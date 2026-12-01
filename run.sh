@@ -633,19 +633,34 @@ clean() {
     info "Cleaning build artifacts..."
     if command -v cargo &> /dev/null; then
         cargo clean
-    else
-        warn "cargo not found; skipping cargo clean."
     fi
-    rm -rf "$TEST_REPORT_DIR" /tmp/virthub_*.sock /tmp/virthub_*.pid /tmp/virthub_*.log
+    # Direct removal guarantees target/release (and all of target/) is cleared
+    # even when cargo is not on PATH.
+    rm -rf "$SCRIPT_DIR/target" "$TEST_REPORT_DIR" /tmp/virthub_*.sock /tmp/virthub_*.pid /tmp/virthub_*.log
     success "Cleanup complete"
 }
 
+clean_all() {
+    header
+    info "Cleaning everything (build artifacts and .venv)..."
+    clean
+    if [ -d "$VENV_DIR" ]; then
+        info "Removing $VENV_DIR ..."
+        rm -rf "$VENV_DIR"
+    fi
+    success "Deep cleanup complete"
+}
+
 run_stress_tests() {
-    warn "Stress tests are not implemented yet. Skipping."
+    ensure_cargo
+    info "Running data-plane stress tests (concurrent transfers)..."
+    cargo test --offline --test data_plane_stress test_concurrent_transfers_stress -- --nocapture
 }
 
 run_chaos_tests() {
-    warn "Chaos tests are not implemented yet. Skipping."
+    ensure_cargo
+    info "Running chaos tests (malformed frames, abandoned connections)..."
+    cargo test --offline --test data_plane_stress test_malformed_frames_and_abandoned_connections_do_not_kill_server -- --nocapture
 }
 
 run_docker() {
@@ -658,7 +673,17 @@ deploy_kubernetes() {
 
 run_tests_with_coverage() {
     ensure_cargo
-    warn "Coverage tests are not implemented yet. Skipping."
+    info "Running tests with llvm source-based coverage..."
+    # Requires: rustup component add llvm-tools-preview (nightly)
+    CARGO_INCREMENTAL=0 RUSTFLAGS="-C instrument-coverage" cargo +nightly test --offline --workspace || {
+        error "Coverage test run failed (is nightly + llvm-tools-preview installed?)"
+        return 1
+    }
+    LLVM_BIN="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin"
+    "$LLVM_BIN/llvm-profdata" merge -sparse target/debug/deps/*.profraw -o target/virthub.profdata
+    "$LLVM_BIN/llvm-cov" report --instr-profile target/virthub.profdata \
+        --ignore-filename-regex "registry|\.cargo" \
+        $(find target/debug/deps -maxdepth 1 -type f -executable | grep -v "\.d$")
 }
 
 show_help() {
@@ -704,6 +729,7 @@ Options:
   --setup-env                Configure HugePages and limits (root)
   --setup-env-check          Check environment prerequisites
   --clean                    Clean build artifacts
+  --clean-all                Clean build artifacts and .venv
   --help, -h                 Show this help
 
 Examples:
@@ -770,6 +796,7 @@ main() {
         --setup-env-check) check_prerequisites full ;;
         --app)             shift; launch_app "$@" ;;
         --clean)           clean ;;
+        --clean-all)       clean_all ;;
         --help|-h)         show_help ;;
         *)                 error "Unknown argument: $1. Use --help for usage." ;;
     esac

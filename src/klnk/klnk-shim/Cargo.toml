@@ -8,13 +8,22 @@ authors.workspace = true
 license.workspace = true
 description = "Interposition and interceptor shim library for Virthub DSM"
 
+[lib]
+name = "klnk_shim"
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 # Internal workspace dependencies
 klnk-core = { path = "../klnk-core" }
+klnk-net = { path = "../klnk-net" }
+klnk-uffd = { path = "../klnk-uffd" }
+store = { path = "../../store" }
+librmashim = { path = "../librmashim" }
 virthub_config = { path = "../../config" }
 
 # Concurrency & System Integration
 once_cell = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 nix = { workspace = true, features = ["socket", "mman"] }
 libc = { workspace = true }
 

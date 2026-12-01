@@ -1,18 +1,21 @@
 // virthub/src/klnk/klnk-shim/src/ipc_client.rs
-
-//! Low‑latency IPC client connecting the interposition shim to the local node daemon.
-//!
-//! This module provides a `DaemonIpcClient` that communicates with `klnk-daemon`
-//! over a Unix domain socket using a simple length‑delimited framing protocol.
-//! All messages are serialized with `bincode`. The client supports automatic
-//! reconnection and configurable timeouts.
+//
+// Low‑latency IPC client connecting the interposition shim to the local node
+// daemon.
+//
+// Speaks the SAME framed protocol as the daemon's control socket
+// (klnk-net): header [version=1][u32 BE len][flags=0] + bincode
+// `ControlMessagePayload`. Previously the shim used a different 4-byte
+// length prefix + private `IpcRequest` enum, which the daemon could not
+// parse — the two could never interoperate.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 use thiserror::Error;
-use serde::{Deserialize, Serialize};
-use klnk_core::domain::{GlobalRegionId, MemoryRegionDescriptor};
+
+use klnk_core::domain::{GlobalRegionId, MemoryRegionDescriptor, MemoryProtectionFlags};
+use klnk_net::control_transport::{ControlMessagePayload, PROTOCOL_VERSION};
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -33,30 +36,6 @@ pub enum IpcError {
 
     #[error("Daemon returned an error: {0}")]
     DaemonError(String),
-}
-
-/// Request types sent from the shim to the daemon.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum IpcRequest {
-    RegisterRegion {
-        region_id: GlobalRegionId,
-        vaddr: u64,
-        size: usize,
-        flags: u32,
-    },
-    DeregisterRegion {
-        region_id: GlobalRegionId,
-    },
-    Heartbeat,
-}
-
-/// Response types returned by the daemon.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum IpcResponse {
-    Ack { success: bool, message: String },
-    RegionRegistered(MemoryRegionDescriptor),
-    RegionDeregistered,
-    Pong,
 }
 
 /// Low‑latency IPC client connecting the interposition shim to the local node daemon.
@@ -126,31 +105,48 @@ impl DaemonIpcClient {
         self.stream = None;
     }
 
-    /// Send a request and wait for a response.
-    fn send_request(&mut self, request: &IpcRequest) -> Result<IpcResponse, IpcError> {
+    /// Send a request and wait for a response using the daemon's framing:
+    /// header [version][u32 BE len][flags] + bincode payload.
+    fn send_request(&mut self, request: &ControlMessagePayload) -> Result<ControlMessagePayload, IpcError> {
         let stream = self.stream.as_mut().ok_or(IpcError::NotConnected)?;
 
-        // Serialize request.
         let payload = bincode::serialize(request)?;
-
-        // Write length prefix and payload.
         let len = payload.len() as u32;
-        stream.write_all(&len.to_be_bytes())?;
+
+        let mut header = [0u8; 6];
+        header[0] = PROTOCOL_VERSION;
+        header[1..5].copy_from_slice(&len.to_be_bytes());
+        header[5] = 0; // flags
+        stream.write_all(&header)?;
         stream.write_all(&payload)?;
         stream.flush()?;
 
-        // Read response length prefix.
-        let mut header = [0u8; 4];
-        stream.read_exact(&mut header)?;
-        let resp_len = u32::from_be_bytes(header) as usize;
-
-        // Read response payload.
+        // Read response header.
+        let mut resp_header = [0u8; 6];
+        stream.read_exact(&mut resp_header)?;
+        if resp_header[0] != PROTOCOL_VERSION {
+            return Err(IpcError::DaemonError(format!(
+                "daemon speaks protocol version {}",
+                resp_header[0]
+            )));
+        }
+        let resp_len = u32::from_be_bytes(resp_header[1..5].try_into().unwrap()) as usize;
         let mut resp_payload = vec![0u8; resp_len];
         stream.read_exact(&mut resp_payload)?;
 
-        // Deserialize response.
-        let response: IpcResponse = bincode::deserialize(&resp_payload)?;
+        let response: ControlMessagePayload = bincode::deserialize(&resp_payload)?;
         Ok(response)
+    }
+
+    /// Interprets a daemon response as success/failure.
+    fn expect_ack(response: ControlMessagePayload) -> Result<String, IpcError> {
+        match response {
+            ControlMessagePayload::ResponseAck { success: true, message } => Ok(message),
+            ControlMessagePayload::ResponseAck { success: false, message } => {
+                Err(IpcError::DaemonError(message))
+            }
+            _ => Err(IpcError::DaemonError("Unexpected response".to_string())),
+        }
     }
 
     /// Request region registration over the Unix domain socket connection.
@@ -165,18 +161,26 @@ impl DaemonIpcClient {
             return Err(IpcError::NotConnected);
         }
 
-        let request = IpcRequest::RegisterRegion {
-            region_id,
+        let request = ControlMessagePayload::RegionRegister {
+            pid: region_id.owner_pid,
             vaddr,
             size,
             flags,
+            owner: 0, // locally owned
         };
+        let _ = Self::expect_ack(self.send_request(&request)?)?;
 
-        match self.send_request(&request)? {
-            IpcResponse::RegionRegistered(desc) => Ok(desc),
-            IpcResponse::Ack { success: false, message } => Err(IpcError::DaemonError(message)),
-            _ => Err(IpcError::DaemonError("Unexpected response".to_string())),
-        }
+        Ok(MemoryRegionDescriptor {
+            region_id,
+            main_vaddr: vaddr,
+            region_size: size,
+            staging_vaddr: 0,
+            staging_num_pages: 0,
+            staging_page_size: 4096,
+            prot_flags: MemoryProtectionFlags(flags),
+            mem_flags: 0,
+            version: 0,
+        })
     }
 
     /// Request region deregistration.
@@ -185,12 +189,12 @@ impl DaemonIpcClient {
             return Err(IpcError::NotConnected);
         }
 
-        let request = IpcRequest::DeregisterRegion { region_id };
-        match self.send_request(&request)? {
-            IpcResponse::RegionDeregistered => Ok(()),
-            IpcResponse::Ack { success: false, message } => Err(IpcError::DaemonError(message)),
-            _ => Err(IpcError::DaemonError("Unexpected response".to_string())),
-        }
+        let request = ControlMessagePayload::RegionDeregister {
+            pid: region_id.owner_pid,
+            vaddr: region_id.vaddr,
+        };
+        Self::expect_ack(self.send_request(&request)?)?;
+        Ok(())
     }
 
     /// Send a heartbeat and check daemon liveness.
@@ -199,11 +203,9 @@ impl DaemonIpcClient {
             return Err(IpcError::NotConnected);
         }
 
-        let request = IpcRequest::Heartbeat;
-        match self.send_request(&request)? {
-            IpcResponse::Pong => Ok(()),
-            _ => Err(IpcError::DaemonError("Unexpected heartbeat response".to_string())),
-        }
+        let request = ControlMessagePayload::Heartbeat { node_id: 0, timestamp: 0 };
+        Self::expect_ack(self.send_request(&request)?)?;
+        Ok(())
     }
 }
 
@@ -212,7 +214,6 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
     use tempfile::tempdir;
-    use klnk_core::domain::MemoryProtectionFlags;
 
     #[test]
     fn test_daemon_ipc_client_initialization() {
@@ -226,6 +227,7 @@ mod tests {
         let region_id = GlobalRegionId {
             owner_pid: 1,
             shmid: 1,
+            vaddr: 0x1000,
         };
         let err = client.register_region(region_id, 0x1000, 4096, 0x3);
         assert!(matches!(err, Err(IpcError::NotConnected)));
@@ -237,33 +239,23 @@ mod tests {
         let socket_path = dir.path().join("test.sock");
         let listener = UnixListener::bind(&socket_path).unwrap();
 
-        // Spawn a simple server thread.
+        // Spawn a simple server thread speaking the daemon's framing.
         let server_thread = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            // Read request
-            let mut header = [0u8; 4];
+            let mut header = [0u8; 6];
             stream.read_exact(&mut header).unwrap();
-            let len = u32::from_be_bytes(header) as usize;
+            assert_eq!(header[0], PROTOCOL_VERSION);
+            let len = u32::from_be_bytes(header[1..5].try_into().unwrap()) as usize;
             let mut payload = vec![0u8; len];
             stream.read_exact(&mut payload).unwrap();
-            let request: IpcRequest = bincode::deserialize(&payload).unwrap();
+            let request: ControlMessagePayload = bincode::deserialize(&payload).unwrap();
 
-            // Process request
             let response = match request {
-                IpcRequest::RegisterRegion { region_id, vaddr, size, flags } => {
-                    IpcResponse::RegionRegistered(MemoryRegionDescriptor {
-                        region_id,
-                        main_vaddr: vaddr,
-                        region_size: size,
-                        staging_vaddr: vaddr,
-                        staging_num_pages: size / 4096,
-                        staging_page_size: 4096,
-                        prot_flags: MemoryProtectionFlags(flags),
-                        mem_flags: 0,
-                        version: 0,
-                    })
-                }
-                _ => IpcResponse::Ack {
+                ControlMessagePayload::RegionRegister { .. } => ControlMessagePayload::ResponseAck {
+                    success: true,
+                    message: "OK".to_string(),
+                },
+                _ => ControlMessagePayload::ResponseAck {
                     success: false,
                     message: "unexpected".to_string(),
                 },
@@ -271,7 +263,11 @@ mod tests {
 
             let resp_payload = bincode::serialize(&response).unwrap();
             let resp_len = resp_payload.len() as u32;
-            stream.write_all(&resp_len.to_be_bytes()).unwrap();
+            let mut resp_header = [0u8; 6];
+            resp_header[0] = PROTOCOL_VERSION;
+            resp_header[1..5].copy_from_slice(&resp_len.to_be_bytes());
+            resp_header[5] = 0;
+            stream.write_all(&resp_header).unwrap();
             stream.write_all(&resp_payload).unwrap();
         });
 
@@ -281,6 +277,7 @@ mod tests {
         let region_id = GlobalRegionId {
             owner_pid: 123,
             shmid: 456,
+            vaddr: 0x7fff_0000_0000,
         };
         let desc = client
             .register_region(region_id, 0x7fff_0000_0000, 4096, 0x3)

@@ -38,6 +38,35 @@ pub struct VirthubConfig {
     /// Precision prediction and PSP‑KV format configuration.
     #[serde(default)]
     pub precision: PrecisionConfig,
+    /// vLLM connector version selection (previously ignored by the parser).
+    #[serde(default)]
+    pub vllm: VllmConfig,
+    /// Security settings (previously ignored by the parser).
+    #[serde(default)]
+    pub security: SecurityConfig,
+    /// Observability settings (previously ignored by the parser).
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
+    /// Startup validation settings (previously ignored by the parser).
+    #[serde(default)]
+    pub validation: ValidationConfig,
+    /// Cluster membership: data-plane addresses of peer nodes.
+    #[serde(default)]
+    pub cluster: ClusterConfig,
+}
+
+/// Cluster membership configuration (`[cluster]` TOML section).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClusterConfig {
+    /// Peer data-plane addresses ("ip:port") to introduce ourselves to.
+    #[serde(default)]
+    pub peers: Vec<String>,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self { peers: Vec::new() }
+    }
 }
 
 /// General settings.
@@ -68,10 +97,24 @@ pub struct StoreConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TierConfig {
     pub l0_enabled: bool,
+    #[serde(default)]
     pub l0_device_ids: Vec<u32>,
     pub l1_enabled: bool,
     pub l2_enabled: bool,
     pub l2_path: String,
+    /// Maximum L1 capacity in blocks (0 = unlimited). Previously ignored by the parser.
+    #[serde(default)]
+    pub l1_max_blocks: usize,
+    /// High/low watermarks for proactive L1 eviction. Previously ignored by the parser.
+    #[serde(default)]
+    pub l1_high_watermark: f64,
+    #[serde(default)]
+    pub l1_low_watermark: f64,
+    /// L2 capacity/IOPs limits. Previously ignored by the parser.
+    #[serde(default)]
+    pub l2_max_size_gb: u64,
+    #[serde(default)]
+    pub l2_max_iops: u64,
 }
 
 /// Master & indexer configuration.
@@ -181,6 +224,113 @@ impl Default for PrecisionConfig {
     }
 }
 
+/// vLLM connector version selection (`[vllm]` TOML section).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VllmConfig {
+    /// "auto", "v1", or "v2".
+    #[serde(default = "default_connector_version")]
+    pub connector_version: String,
+}
+
+fn default_connector_version() -> String {
+    "auto".to_string()
+}
+
+impl Default for VllmConfig {
+    fn default() -> Self {
+        Self {
+            connector_version: default_connector_version(),
+        }
+    }
+}
+
+/// Security settings (`[security]` TOML section).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SecurityConfig {
+    /// Enable authentication for the control plane (Unix socket).
+    #[serde(default)]
+    pub enable_auth: bool,
+    /// Path to TLS certificates for the data plane (RDMA/TCP).
+    #[serde(default)]
+    pub tls_cert_path: Option<String>,
+    #[serde(default)]
+    pub tls_key_path: Option<String>,
+    /// Allowed peer certificate fingerprints (empty = allow all).
+    #[serde(default)]
+    pub allowed_peers: Vec<String>,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            enable_auth: false,
+            tls_cert_path: None,
+            tls_key_path: None,
+            allowed_peers: Vec::new(),
+        }
+    }
+}
+
+/// Observability settings (`[observability]` TOML section).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ObservabilityConfig {
+    /// Prometheus metrics endpoint.
+    #[serde(default = "default_metrics_bind_addr")]
+    pub metrics_bind_addr: String,
+    /// Enable detailed latency histograms.
+    #[serde(default)]
+    pub detailed_latency: bool,
+    /// Jaeger tracing endpoint (optional).
+    #[serde(default)]
+    pub tracing_endpoint: Option<String>,
+}
+
+fn default_metrics_bind_addr() -> String {
+    "0.0.0.0:9090".to_string()
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            metrics_bind_addr: default_metrics_bind_addr(),
+            detailed_latency: false,
+            tracing_endpoint: None,
+        }
+    }
+}
+
+/// Startup validation settings (`[validation]` TOML section).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ValidationConfig {
+    /// Strict mode: fail on unknown configuration keys.
+    #[serde(default)]
+    pub strict_mode: bool,
+    /// Validate hardware capabilities at startup.
+    #[serde(default = "default_true")]
+    pub validate_hardware: bool,
+    /// Required kernel features (comma‑separated).
+    #[serde(default)]
+    pub required_kernel_features: String,
+    /// Minimum Linux kernel version.
+    #[serde(default)]
+    pub min_kernel_version: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for ValidationConfig {
+    fn default() -> Self {
+        Self {
+            strict_mode: false,
+            validate_hardware: default_true(),
+            required_kernel_features: String::new(),
+            min_kernel_version: String::new(),
+        }
+    }
+}
+
 impl VirthubConfig {
     /// Loads and parses the configuration file from disk.
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
@@ -240,6 +390,11 @@ impl Default for VirthubConfig {
                     l1_enabled: true,
                     l2_enabled: false,
                     l2_path: "/mnt/nvme/virthub_cache".to_string(),
+                    l1_max_blocks: 0,
+                    l1_high_watermark: 0.85,
+                    l1_low_watermark: 0.70,
+                    l2_max_size_gb: 100,
+                    l2_max_iops: 10000,
                 },
                 block_size: 2_097_152,
             },
@@ -285,6 +440,11 @@ impl Default for VirthubConfig {
                 memlock_limit: 0,
             },
             precision: PrecisionConfig::default(),
+            vllm: VllmConfig::default(),
+            security: SecurityConfig::default(),
+            observability: ObservabilityConfig::default(),
+            validation: ValidationConfig::default(),
+            cluster: ClusterConfig::default(),
         }
     }
 }
@@ -337,5 +497,288 @@ mod tests {
         assert_eq!(precision.nominal_pressure_threshold, 0.70);
         assert_eq!(precision.critical_pressure_threshold, 0.88);
         assert_eq!(precision.critical_relax_threshold, 0.82);
+    }
+
+    #[test]
+    fn test_full_section_parsing() {
+        let toml_str = r#"
+[general]
+log_level = "debug"
+control_socket = "/tmp/vh.sock"
+data_bind_addr = "127.0.0.1:19001"
+node_id = "node-2"
+
+[klnk]
+enable_uffd_move = false
+fallback_copy = true
+staging_num_pages = 8
+huge_page_size = 2097152
+
+[store]
+block_size = 4096
+
+[store.tier]
+l0_enabled = true
+l0_device_ids = [0]
+l1_enabled = true
+l2_enabled = true
+l2_path = "/tmp/cache"
+l1_max_blocks = 100
+l1_high_watermark = 0.9
+l1_low_watermark = 0.6
+l2_max_size_gb = 50
+l2_max_iops = 5000
+
+[master.raft]
+embedded = false
+initial_peers = ["node-1", "node-2"]
+etcd_endpoints = ["http://127.0.0.1:2379"]
+
+[master.scheduler]
+prefetch_window = 4
+l0_promote_threshold = 50
+l1_demote_idle_secs = 30
+lru_decay = 0.5
+
+[master.sharding]
+shard_count = 32
+
+[transport]
+default_protocol = "tcp"
+
+[transport.rdma]
+device_name = ""
+enable_gdr = true
+rq_prepost_count = 512
+control_immediate = false
+
+[transport.tcp]
+io_uring_enabled = false
+tcp_port = 19003
+
+[ebpf]
+enabled = false
+program_path = "/dev/null"
+report_interval_ms = 50
+
+[tuning]
+numa_node = 1
+operation_timeout_ms = 100
+memlock_limit = 1024
+
+[precision]
+format_generation = 2
+sink_window = 8
+local_window = 32
+critical_layer_count = 1
+elevated_pressure_threshold = 0.8
+nominal_pressure_threshold = 0.7
+critical_pressure_threshold = 0.9
+critical_relax_threshold = 0.85
+
+[vllm]
+connector_version = "v2"
+
+[security]
+enable_auth = true
+tls_cert_path = "/tmp/cert.crt"
+tls_key_path = "/tmp/key.pem"
+allowed_peers = ["aa:bb"]
+
+[observability]
+metrics_bind_addr = "127.0.0.1:9091"
+detailed_latency = true
+tracing_endpoint = "http://127.0.0.1:14268/api/traces"
+
+[validation]
+strict_mode = true
+validate_hardware = false
+required_kernel_features = "userfaultfd"
+min_kernel_version = "6.8.0"
+
+[cluster]
+peers = ["192.168.2.206:19002", "192.168.2.237:19002"]
+"#;
+        let config: VirthubConfig = toml::from_str(toml_str).expect("full config must parse");
+
+        assert_eq!(config.general.node_id, "node-2");
+        assert_eq!(config.parsed_node_id(), 2);
+        assert!(!config.klnk.enable_uffd_move);
+        assert_eq!(config.store.block_size, 4096);
+        assert_eq!(config.store.tier.l1_max_blocks, 100);
+        assert_eq!(config.store.tier.l2_max_size_gb, 50);
+        assert!(!config.master.raft.embedded);
+        assert_eq!(config.master.sharding.shard_count, 32);
+        assert_eq!(config.transport.default_protocol, "tcp");
+        assert_eq!(config.transport.tcp.tcp_port, 19003);
+        assert_eq!(config.precision.format_generation, 2);
+        assert_eq!(config.vllm.connector_version, "v2");
+        assert!(config.security.enable_auth);
+        assert_eq!(config.security.allowed_peers, vec!["aa:bb".to_string()]);
+        assert_eq!(config.observability.metrics_bind_addr, "127.0.0.1:9091");
+        assert!(config.observability.detailed_latency);
+        assert!(config.validation.strict_mode);
+        assert!(!config.validation.validate_hardware);
+        assert_eq!(config.cluster.peers.len(), 2);
+    }
+
+    #[test]
+    fn test_optional_sections_default_when_omitted() {
+        let toml_str = r#"
+[general]
+log_level = "info"
+control_socket = "/tmp/vh.sock"
+data_bind_addr = "0.0.0.0:19001"
+node_id = "node-1"
+
+[klnk]
+enable_uffd_move = true
+fallback_copy = true
+staging_num_pages = 16
+huge_page_size = 2097152
+
+[store]
+block_size = 2097152
+
+[store.tier]
+l0_enabled = false
+l1_enabled = true
+l2_enabled = false
+l2_path = "/tmp/cache"
+
+[master.raft]
+embedded = true
+initial_peers = ["node-1"]
+etcd_endpoints = []
+
+[master.scheduler]
+prefetch_window = 8
+l0_promote_threshold = 100
+l1_demote_idle_secs = 60
+lru_decay = 0.8
+
+[master.sharding]
+shard_count = 64
+
+[transport]
+default_protocol = "tcp"
+
+[transport.rdma]
+device_name = ""
+enable_gdr = false
+rq_prepost_count = 1024
+control_immediate = true
+
+[transport.tcp]
+io_uring_enabled = true
+tcp_port = 19002
+
+[ebpf]
+enabled = true
+program_path = "/usr/lib/virthub/stride_tracer.bpf.o"
+report_interval_ms = 100
+
+[tuning]
+numa_node = -1
+operation_timeout_ms = 500
+memlock_limit = 0
+"#;
+        let config: VirthubConfig = toml::from_str(toml_str).expect("minimal config must parse");
+        // Omitted sections and keys fall back to their defaults.
+        assert_eq!(config.precision, PrecisionConfig::default());
+        assert_eq!(config.vllm, VllmConfig::default());
+        assert_eq!(config.security, SecurityConfig::default());
+        assert_eq!(config.observability, ObservabilityConfig::default());
+        assert_eq!(config.validation, ValidationConfig::default());
+        assert_eq!(config.cluster, ClusterConfig::default());
+        assert_eq!(config.store.tier.l0_device_ids, Vec::<u32>::new());
+        assert_eq!(config.store.tier.l1_max_blocks, 0);
+    }
+
+    #[test]
+    fn test_load_missing_file_yields_io_error() {
+        let missing = std::env::temp_dir().join(format!(
+            "virthub_missing_{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        let err = VirthubConfig::load_from_file(&missing).unwrap_err();
+        assert!(matches!(err, ConfigError::IoError { .. }));
+    }
+
+    #[test]
+    fn test_load_malformed_toml_yields_parse_error() {
+        let path = std::env::temp_dir().join(format!("virthub_bad_{}.toml", std::process::id()));
+        std::fs::write(&path, "[general\nlog_level = \"info\"").unwrap();
+        let err = VirthubConfig::load_from_file(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(err, ConfigError::ParseError { .. }));
+    }
+
+    #[test]
+    fn test_unknown_keys_are_ignored() {
+        let toml_str = r#"
+[general]
+log_level = "info"
+control_socket = "/tmp/x.sock"
+data_bind_addr = "0.0.0.0:19001"
+node_id = "node-1"
+surprise_key = 42
+
+[klnk]
+enable_uffd_move = true
+fallback_copy = true
+staging_num_pages = 4
+huge_page_size = 2097152
+
+[store]
+block_size = 4096
+
+[store.tier]
+l0_enabled = false
+l1_enabled = true
+l2_enabled = false
+l2_path = "/tmp/c"
+
+[master.raft]
+embedded = true
+initial_peers = ["node-1"]
+etcd_endpoints = []
+
+[master.scheduler]
+prefetch_window = 4
+l0_promote_threshold = 10
+l1_demote_idle_secs = 30
+lru_decay = 0.5
+
+[master.sharding]
+shard_count = 64
+
+[transport]
+default_protocol = "tcp"
+
+[transport.rdma]
+device_name = ""
+enable_gdr = false
+rq_prepost_count = 512
+control_immediate = true
+
+[transport.tcp]
+io_uring_enabled = true
+tcp_port = 19002
+
+[ebpf]
+enabled = true
+program_path = "/dev/null"
+report_interval_ms = 100
+
+[tuning]
+numa_node = -1
+operation_timeout_ms = 500
+memlock_limit = 0
+"#;
+        let config: VirthubConfig =
+            toml::from_str(toml_str).expect("unknown keys must be ignored");
+        assert_eq!(config.general.log_level, "info");
     }
 }

@@ -39,8 +39,6 @@ pub enum VllmConnectorError {
     #[error("RMA engine failure: {0}")]
     RmaEngineFailed(#[from] RmaEngineError),
 
-    #[error("Transport communication failed: {0}")]
-    TransportFailed(String),
 
     #[error("Block {0} not found in local registry")]
     BlockNotFound(u64),
@@ -91,7 +89,11 @@ impl VirthubVllmConnector {
             )))?;
 
         let verbs_config = RdmaEndpointConfig {
-            device_name: Some(config.transport.rdma.device_name.clone()),
+            device_name: if config.transport.rdma.device_name.is_empty() {
+                None
+            } else {
+                Some(config.transport.rdma.device_name.clone())
+            },
             enable_gdr: config.transport.rdma.enable_gdr,
             rq_prepost_count: config.transport.rdma.rq_prepost_count as u32,
             control_immediate: config.transport.rdma.control_immediate,
@@ -348,16 +350,37 @@ mod tests {
         let config = create_test_config();
         let connector = VirthubVllmConnector::new(config).unwrap();
 
-        let peer: SocketAddr = "192.168.1.10:10000".parse().unwrap();
-        let remote_vaddr = 0x7fff_2000_0000;
-        let remote_rkey = 1234;
-        let local_vaddr = 0x7fff_3000_0000;
+        // Real data plane: loopback server with a registered 2 MiB buffer.
+        let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let server = librmashim::RmaTransportEngine::auto_detect(
+            librmashim::RdmaEndpointConfig {
+                bind_addr: Some(listen),
+                ..Default::default()
+            },
+            listen,
+        )
+        .expect("server engine");
         let size = 2 * 1024 * 1024;
+        let buf: *mut u8 = Box::into_raw(vec![0x5Au8; size].into_boxed_slice()) as *mut u8;
+        let region = server
+            .register_memory_region(buf as u64, size, None)
+            .expect("register");
+        let peer = loop {
+            if let Some(addr) = server.bound_addr() {
+                break addr;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
 
-        let result = connector
-            .swap_in_remote_block(peer, remote_vaddr, remote_rkey, local_vaddr, size)
-            .await;
-        assert!(result.is_ok());
+        let dst: *mut u8 = Box::into_raw(vec![0u8; size].into_boxed_slice()) as *mut u8;
+        connector
+            .swap_in_remote_block(peer, region.vaddr, region.rkey, dst as u64, size)
+            .await
+            .expect("swap-in over real transport");
+
+        let got: Box<[u8]> = unsafe { Box::from_raw(std::slice::from_raw_parts_mut(dst, size)) };
+        assert!(got.iter().all(|&b| b == 0x5A), "block bytes must cross the wire");
+        connector.close().expect("close");
     }
 
     #[tokio::test]
@@ -397,5 +420,48 @@ mod tests {
         assert_eq!(connector.registered_block_count().await, 0);
         assert_eq!(connector.get_block_policy(1), None);
         assert_eq!(connector.get_block_sidecar(2), None);
+    }
+
+    #[tokio::test]
+    async fn test_register_kv_cache_and_legacy_fetch() {
+        let config = create_test_config();
+        let connector = VirthubVllmConnector::new(config).expect("connector");
+
+        // register_kv_cache: raw region registration without block tracking.
+        let vaddr = 0x7fff_6000_0000u64;
+        let handle = connector
+            .register_kv_cache(vaddr, 4096, 0)
+            .expect("register kv cache");
+        assert_eq!(handle.vaddr, vaddr);
+        assert_eq!(handle.length, 4096);
+
+        // fetch_remote_kv_block delegates to swap-in; use a loopback server.
+        let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let server = librmashim::RmaTransportEngine::auto_detect(
+            librmashim::RdmaEndpointConfig {
+                bind_addr: Some(listen),
+                ..Default::default()
+            },
+            listen,
+        )
+        .expect("server engine");
+        let buf: *mut u8 = Box::into_raw(vec![0x3Cu8; 4096].into_boxed_slice()) as *mut u8;
+        let region = server.register_memory_region(buf as u64, 4096, None).expect("register");
+        let peer = loop {
+            if let Some(addr) = server.bound_addr() {
+                break addr;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+
+        let dst: *mut u8 = Box::into_raw(vec![0u8; 4096].into_boxed_slice()) as *mut u8;
+        connector
+            .fetch_remote_kv_block(peer, region.vaddr, region.rkey, dst as u64, 4096)
+            .await
+            .expect("legacy fetch");
+        let got: Box<[u8]> = unsafe { Box::from_raw(std::slice::from_raw_parts_mut(dst, 4096)) };
+        assert!(got.iter().all(|&b| b == 0x3C));
+
+        connector.close().expect("close");
     }
 }

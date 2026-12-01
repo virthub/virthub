@@ -26,6 +26,7 @@ serde_json = { workspace = true }
 # System & Telemetry
 tracing = "0.1"
 thiserror = { workspace = true }
+async-trait = "0.1"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros"] }

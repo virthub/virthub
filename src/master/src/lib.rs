@@ -1,6 +1,8 @@
 // virthub/src/master/src/lib.rs
 
 pub mod coordinator;
+pub mod raft_state;
+pub mod scheduler;
 
 // Re-export primary coordinator types for workspace consumption
 pub use coordinator::{

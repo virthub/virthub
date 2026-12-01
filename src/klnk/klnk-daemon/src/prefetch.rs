@@ -324,3 +324,187 @@ pub fn create_prefetch_engine(
     let engine = PrefetchEngine::new(config, control_plane, rma_engine, staging_pool, rx);
     (engine, tx)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use klnk_core::domain::{
+        GlobalRegionId, MemoryProtectionFlags, MemoryRegionDescriptor, NodeId,
+        RemoteEndpointInfo,
+    };
+    use librmashim::{RdmaEndpointConfig, RmaTransportEngine};
+    use store::staging_pool::PAGE_SIZE_4K;
+    use std::time::Duration;
+
+    const BASE: u64 = 0x7fff_3000_0000;
+
+    fn descriptor(region_id: GlobalRegionId, vaddr: u64, size: usize) -> MemoryRegionDescriptor {
+        MemoryRegionDescriptor {
+            region_id,
+            main_vaddr: vaddr,
+            region_size: size,
+            staging_vaddr: 0,
+            staging_num_pages: 0,
+            staging_page_size: 4096,
+            prot_flags: MemoryProtectionFlags(0x3),
+            mem_flags: 0,
+            version: 0,
+        }
+    }
+
+    /// Loopback server with a registered pattern buffer (3 pages worth).
+    async fn start_server() -> (Arc<RmaTransportEngine>, SocketAddr, u64, u32) {
+        let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let engine = RmaTransportEngine::auto_detect(
+            RdmaEndpointConfig {
+                bind_addr: Some(listen),
+                ..Default::default()
+            },
+            listen,
+        )
+        .expect("server engine");
+        let buf: *mut u8 = Box::into_raw(vec![0xABu8; 3 * 4096].into_boxed_slice()) as *mut u8;
+        let region = engine
+            .register_memory_region(buf as u64, 3 * 4096, None)
+            .expect("register");
+        loop {
+            if let Some(addr) = engine.bound_addr() {
+                return (engine, addr, region.vaddr, region.rkey);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_fetches_remote_pages_and_tracks_slots() {
+        let (_server, server_addr, remote_vaddr, remote_rkey) = start_server().await;
+        // The remote node serves real memory at `remote_vaddr`; the shared
+        // address space therefore uses that base for the two pages.
+        let base = remote_vaddr;
+
+        let cp = ControlPlaneManager::new(NodeId(1));
+        // Two remote-owned pages (owner = Node 2).
+        let rid = GlobalRegionId {
+            owner_pid: 42,
+            shmid: -1,
+            vaddr: base,
+        };
+        cp.register_region_owned(descriptor(rid, base, 2 * 4096), NodeId(2), vec![])
+            .unwrap();
+        cp.register_remote_node(RemoteEndpointInfo {
+            node_id: NodeId(2),
+            socket_addr: server_addr,
+            metadata_vaddr: remote_vaddr,
+            metadata_rkey: remote_rkey,
+            metadata_len: 3 * 4096,
+            metadata_version: 0,
+            invalidation_vaddr: 0,
+            invalidation_rkey: 0,
+            invalidation_len: 0,
+            numa_node: 0,
+            supports_gdr: false,
+        });
+
+        let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let client =
+            RmaTransportEngine::auto_detect(RdmaEndpointConfig::default(), listen).unwrap();
+        let pool = StagingMemoryPool::new(2, PAGE_SIZE_4K, 0).unwrap();
+        let (mut engine, tx) = create_prefetch_engine(
+            cp,
+            client,
+            pool,
+            PrefetchConfig {
+                max_concurrent_requests: 4,
+                max_prefetch_count: 2, // cap the recommendation (count=10) at 2
+                enabled: true,
+            },
+        );
+
+        let pages = engine.get_prefetched_pages();
+        engine.start();
+
+        tx.send(PrefetchRecommendation {
+            pid: 1,
+            base_vaddr: base,
+            stride_bytes: 4096,
+            count: 10,
+        })
+        .unwrap();
+
+        for _ in 0..100 {
+            if engine.metrics().total_pages_prefetched.load(Ordering::Relaxed) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(
+            engine.metrics().total_pages_prefetched.load(Ordering::Relaxed),
+            2,
+            "max_prefetch_count must cap the recommendation"
+        );
+        assert_eq!(
+            engine.metrics().total_bytes_prefetched.load(Ordering::Relaxed),
+            2 * 4096
+        );
+        assert!(pages.contains_key(&base), "page 0 prefetched");
+        assert!(pages.contains_key(&(base + 4096)), "page 1 prefetched");
+
+        // Consumption removes the slot atomically.
+        let slot = engine.take_prefetched_slot(base).expect("slot present");
+        assert_eq!(slot.size, PAGE_SIZE_4K);
+        assert!(!pages.contains_key(&base), "taken slot must be removed");
+        assert!(engine.take_prefetched_slot(base).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_skips_local_owned_and_unknown_pages() {
+        let cp = ControlPlaneManager::new(NodeId(1));
+        // Locally owned page (prefetch must skip it).
+        let rid = GlobalRegionId {
+            owner_pid: 42,
+            shmid: -1,
+            vaddr: BASE,
+        };
+        cp.register_region_owned(descriptor(rid, BASE, 4096), NodeId(1), vec![])
+            .unwrap();
+
+        let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let client =
+            RmaTransportEngine::auto_detect(RdmaEndpointConfig::default(), listen).unwrap();
+        let pool = StagingMemoryPool::new(2, PAGE_SIZE_4K, 0).unwrap();
+        let (mut engine, tx) = create_prefetch_engine(
+            cp,
+            client,
+            pool,
+            PrefetchConfig {
+                max_concurrent_requests: 2,
+                max_prefetch_count: 8,
+                enabled: true,
+            },
+        );
+        engine.start();
+
+        // One local-owned page and one unknown page: both must be skipped.
+        tx.send(PrefetchRecommendation {
+            pid: 1,
+            base_vaddr: BASE,
+            stride_bytes: 4096,
+            count: 2,
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            engine.metrics().total_pages_prefetched.load(Ordering::Relaxed),
+            0,
+            "no prefetch for local-owned or unknown pages"
+        );
+        assert_eq!(
+            engine.metrics().total_prefetch_errors.load(Ordering::Relaxed),
+            0,
+            "skips must not count as errors"
+        );
+        assert!(engine.get_prefetched_pages().is_empty());
+    }
+}

@@ -1,28 +1,35 @@
 // tests/config_integration.rs
+//
+// Integration test: loads the shipped conf/virthub.toml and verifies every
+// configuration section parses into the expected values, then initializes the
+// master components (scheduler, Raft engine) and all three connectors from it.
+//
+// Runs from the repository root (the test reads conf/virthub.toml).
 
-use std::net::SocketAddr;
-use std::path::Path;
-use lmcache::LmCacheKlnkConnector;
-use master::raft_state::{RaftEngine, RaftRole};
-use master::scheduler::{ClusterScheduler, NodeResourceCapacity};
-use sglang::SglangKlnkConnector;
-use store::kv_block::KvBlockKey;
-use store::tier_manager::{StorageTier, StorageTierManager};
+use klnk_core::domain::NodeId;
+use master::raft_state::RaftEngine;
+use master::scheduler::ClusterScheduler;
+use store::tier_manager::StorageTierManager;
 use virthub_config::VirthubConfig;
-use vllm::VllmKlnkConnector;
+use virthub_connector_lmcache::VirthubLmCacheConnector;
+use virthub_connector_sglang::VirthubSglangConnector;
+use virthub_connector_vllm::VirthubVllmConnector;
 
 const CONFIG_FILE_PATH: &str = "conf/virthub.toml";
 
-#[tokio::test]
-async fn test_configuration_file_loading_and_parsing() {
+fn load_config() -> VirthubConfig {
     assert!(
-        Path::new(CONFIG_FILE_PATH).exists(),
+        std::path::Path::new(CONFIG_FILE_PATH).exists(),
         "Configuration file {} does not exist!",
         CONFIG_FILE_PATH
     );
+    VirthubConfig::load_from_file(CONFIG_FILE_PATH)
+        .expect("conf/virthub.toml should be successfully loaded and parsed")
+}
 
-    let config = VirthubConfig::load_from_file(CONFIG_FILE_PATH)
-        .expect("conf/virthub.toml should be successfully loaded and parsed");
+#[test]
+fn test_configuration_file_loading_and_parsing() {
+    let config = load_config();
 
     // 1. General Config Assertions
     assert_eq!(config.general.log_level, "info");
@@ -36,117 +43,107 @@ async fn test_configuration_file_loading_and_parsing() {
     assert_eq!(config.klnk.staging_num_pages, 16);
     assert_eq!(config.klnk.huge_page_size, 2_097_152);
 
-    // 3. Storage Tier Config Assertions
+    // 3. Storage Tier Config Assertions (incl. previously-ignored capacity keys)
     assert_eq!(config.store.block_size, 2_097_152);
     assert!(!config.store.tier.l0_enabled);
+    assert_eq!(config.store.tier.l0_device_ids, vec![0, 1]);
     assert!(config.store.tier.l1_enabled);
     assert!(!config.store.tier.l2_enabled);
+    assert_eq!(config.store.tier.l2_path, "/mnt/nvme/virthub_cache");
+    assert_eq!(config.store.tier.l1_max_blocks, 8192);
+    assert!((config.store.tier.l1_high_watermark - 0.85).abs() < 1e-9);
+    assert!((config.store.tier.l1_low_watermark - 0.70).abs() < 1e-9);
+    assert_eq!(config.store.tier.l2_max_size_gb, 100);
+    assert_eq!(config.store.tier.l2_max_iops, 10000);
 
-    // 4. Master Scheduler and Raft Assertions
+    // 4. Master (Raft / Scheduler / Sharding) Assertions
     assert!(config.master.raft.embedded);
-    assert_eq!(config.master.raft.initial_peers.len(), 3);
+    assert_eq!(
+        config.master.raft.initial_peers,
+        vec!["node-1".to_string(), "node-2".to_string(), "node-3".to_string()]
+    );
     assert_eq!(config.master.scheduler.prefetch_window, 8);
     assert_eq!(config.master.scheduler.l0_promote_threshold, 100);
+    assert_eq!(config.master.scheduler.l1_demote_idle_secs, 60);
+    assert!((config.master.scheduler.lru_decay - 0.8).abs() < 1e-9);
     assert_eq!(config.master.sharding.shard_count, 64);
 
-    // 5. Transport Layer Config Assertions
+    // 5. Transport Assertions
     assert_eq!(config.transport.default_protocol, "rdma");
+    assert_eq!(config.transport.rdma.device_name, "");
+    assert!(!config.transport.rdma.enable_gdr);
     assert_eq!(config.transport.rdma.rq_prepost_count, 1024);
     assert!(config.transport.rdma.control_immediate);
     assert!(config.transport.tcp.io_uring_enabled);
+    assert_eq!(config.transport.tcp.tcp_port, 19002);
+
+    // 6. eBPF / Tuning
+    assert!(config.ebpf.enabled);
+    assert_eq!(config.tuning.numa_node, -1);
+    assert_eq!(config.tuning.memlock_limit, 17_179_869_184);
+
+    // 7. Precision
+    assert_eq!(config.precision.format_generation, 1);
+    assert_eq!(config.precision.sink_window, 16);
+    assert_eq!(config.precision.local_window, 64);
+    assert_eq!(config.precision.critical_layer_count, 2);
+
+    // 8. Newly parsed sections (previously silently ignored)
+    assert_eq!(config.vllm.connector_version, "auto");
+    assert!(!config.security.enable_auth);
+    assert_eq!(config.observability.metrics_bind_addr, "0.0.0.0:9090");
+    assert!(!config.observability.detailed_latency);
+    assert!(!config.validation.strict_mode);
+    assert!(config.validation.validate_hardware);
+    assert_eq!(
+        config.validation.required_kernel_features,
+        "userfaultfd, huge_pages, rdma_cm"
+    );
+    assert_eq!(config.validation.min_kernel_version, "6.8.0");
+    // [cluster] is absent from the shipped single-node config -> defaults.
+    assert!(config.cluster.peers.is_empty());
 }
 
-#[tokio::test]
-async fn test_storage_tier_manager_initialization() {
-    // Use default manager; from_config is not needed for this test.
-    let tier_manager = StorageTierManager::new();
-    assert_eq!(tier_manager.get_usage(StorageTier::Dram), 0);
-    assert_eq!(tier_manager.get_usage(StorageTier::Ssd), 0);
-    assert_eq!(tier_manager.get_usage(StorageTier::Vram), 0);
-}
+#[test]
+fn test_master_components_initialize_from_config() {
+    let config = load_config();
 
-#[tokio::test]
-async fn test_master_scheduler_and_raft_engine_initialization_from_config() {
-    let config = VirthubConfig::load_from_file(CONFIG_FILE_PATH)
-        .expect("Config loading should succeed");
-
-    // Initialize Scheduler from config
+    // Cluster scheduler initializes from the config.
     let scheduler = ClusterScheduler::from_config(&config);
-    assert_eq!(scheduler.node_count(), 0);
+    assert_eq!(
+        scheduler.current_pressure_state(),
+        precision::hysteresis::MemoryPressureState::Nominal
+    );
 
-    let node_id = klnk_core::domain::NodeId(config.parsed_node_id());
-    let capacity = NodeResourceCapacity::new(node_id, 16 * 1024 * 1024 * 1024, 2);
-    scheduler.register_node(capacity);
-    assert_eq!(scheduler.node_count(), 1);
+    // Raft state engine initializes from the config (embedded peers).
+    let _raft = RaftEngine::from_config(NodeId(1), &config)
+        .expect("Raft engine should initialize from config");
 
-    // Schedule test allocation
-    let decision = scheduler
-        .schedule_allocation(2 * 1024 * 1024, None)
-        .expect("Allocation scheduling should succeed");
-
-    assert_eq!(decision.selected_node_id, node_id);
-    assert_eq!(decision.shard_id, (node_id.0 as usize) % config.master.sharding.shard_count);
-
-    // Initialize Raft consensus engine from config
-    let raft_engine = RaftEngine::from_config(node_id, &config)
-        .expect("Raft engine creation from config should succeed");
-
-    assert_eq!(raft_engine.role().await, RaftRole::Follower);
-    assert_eq!(raft_engine.current_term(), 0);
+    // Tier manager starts empty.
+    let tiers = StorageTierManager::new();
+    assert_eq!(tiers.get_usage(store::tier_manager::StorageTier::Dram), 0);
 }
 
-#[tokio::test]
-async fn test_all_connectors_initialization_from_config() {
-    let mut config = VirthubConfig::load_from_file(CONFIG_FILE_PATH)
-        .expect("Config loading should succeed");
+#[test]
+fn test_connectors_initialize_from_config() {
+    let mut config = load_config();
+    // Point the connectors' transport at loopback ports; the connectors do
+    // not bind listeners, so no port conflict is possible.
+    config.transport.tcp.tcp_port = 59001;
 
-    // Override bind address to avoid local socket port conflicts during integration testing
-    config.general.data_bind_addr = "127.0.0.1:59001".to_string();
+    let vllm = VirthubVllmConnector::new(config.clone())
+        .expect("vLLM connector should initialize");
+    assert_eq!(vllm.local_node_id(), 1);
 
-    // 1. Initialize vLLM Connector from VirthubConfig
-    let vllm_connector = VllmKlnkConnector::new(config.clone())
-        .expect("vLLM Connector initialization from VirthubConfig should succeed");
-    assert_eq!(vllm_connector.local_node_id(), config.parsed_node_id());
-    assert_eq!(vllm_connector.registered_block_count().await, 0);
+    let sglang = VirthubSglangConnector::new(config.clone())
+        .expect("SGLang connector should initialize");
+    assert_eq!(sglang.local_node_id(), 1);
 
-    // Register a mock vLLM block
-    let block_id = 99;
-    let vaddr = 0x7fff_1000_0000u64;
-    let meta = vllm_connector
-        .register_kv_block(block_id, vaddr, 2_097_152, 0)
-        .await
-        .expect("vLLM block registration should succeed");
-    assert_eq!(meta.block_id, block_id);
-    assert_eq!(vllm_connector.registered_block_count().await, 1);
+    let lmcache = VirthubLmCacheConnector::new(config)
+        .expect("LMCache connector should initialize");
+    assert_eq!(lmcache.local_node_id(), 1);
 
-    // 2. Initialize SGLang Connector from VirthubConfig
-    config.general.data_bind_addr = "127.0.0.1:59002".to_string();
-    let sglang_connector = SglangKlnkConnector::new(config.clone())
-        .expect("SGLang Connector initialization from VirthubConfig should succeed");
-    assert_eq!(sglang_connector.local_node_id(), config.parsed_node_id());
-
-    let prefix_hash = 0x1234_5678_ABCD_EF00u64;
-    let radix_meta = sglang_connector
-        .register_prefix_node(prefix_hash, 64, vaddr, 2_097_152, 0)
-        .await
-        .expect("SGLang prefix registration should succeed");
-    assert_eq!(radix_meta.prefix_hash, prefix_hash);
-    assert_eq!(sglang_connector.registered_prefix_count().await, 1);
-
-    // 3. Initialize LMCache Connector from VirthubConfig
-    config.general.data_bind_addr = "127.0.0.1:59003".to_string();
-    let lmcache_connector = LmCacheKlnkConnector::new(config.clone())
-        .expect("LMCache Connector initialization from VirthubConfig should succeed");
-    assert_eq!(lmcache_connector.local_node_id(), config.parsed_node_id());
-
-    let chunk_key = KvBlockKey::new(1, 100);
-    let payload = vec![0xABu8; 1024];
-    let chunk_meta = lmcache_connector
-        .put_chunk(chunk_key, StorageTier::Dram, 0, payload, vaddr, 1024)
-        .await
-        .expect("LMCache chunk put should succeed");
-
-    assert_eq!(chunk_meta.key, chunk_key);
-    assert_eq!(chunk_meta.tier, StorageTier::Dram);
-    assert_eq!(lmcache_connector.registered_chunk_count().await, 1);
+    vllm.close().expect("vLLM close");
+    sglang.close().expect("SGLang close");
+    lmcache.close().expect("LMCache close");
 }

@@ -244,4 +244,63 @@ impl RdmaProvider {
         debug!("Software optimizations enabled");
         Ok(())
     }
+
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rq_refill::ReceiveBufferSlot;
+    use std::net::SocketAddr;
+
+    fn provider() -> RdmaProvider {
+        RdmaProvider::new(RdmaEndpointConfig::default()).expect("provider")
+    }
+
+    #[test]
+    fn test_register_deregister_lifecycle() {
+        let p = provider();
+        let r1 = p.register_region(0x1000, 4096, 0x3).expect("register 1");
+        let r2 = p.register_region(0x2000, 4096, 0x3).expect("register 2");
+        assert_ne!(r1.rkey, r2.rkey, "rkeys must be distinct");
+
+        // Registering the same vaddr+size reuses the existing region.
+        let reuse = p.register_region(0x1000, 4096, 0x3).expect("reuse");
+        assert_eq!(reuse.rkey, r1.rkey);
+
+        p.deregister_region(r1.rkey).expect("deregister");
+        assert!(
+            p.deregister_region(r1.rkey).is_err(),
+            "double deregister must fail"
+        );
+    }
+
+    #[test]
+    fn test_software_ops_complete_without_moving_memory() {
+        let p = provider();
+        let peer: SocketAddr = "127.0.0.1:19002".parse().unwrap();
+
+        p.post_read(peer, 0x1000, 1, 0x2000, 4096).expect("read");
+        p.post_write(peer, 0x1000, 1, 0x2000, 4096).expect("write");
+        let old = p.post_atomic_cas(peer, 0x1000, 1, 7, 42).expect("cas");
+        assert_eq!(old, 7, "software CAS returns the compare value");
+        let faa = p.post_atomic_faa(peer, 0x1000, 1, 5).expect("faa");
+        assert_eq!(faa, 5);
+
+        // Four completed ops; poll drains them.
+        assert_eq!(p.poll_cq(16).expect("poll"), 4);
+        assert_eq!(p.poll_cq(16).expect("poll"), 0, "polled queue is empty");
+    }
+
+    #[test]
+    fn test_refill_rq_and_optimizations() {
+        let p = provider();
+        let slots = vec![
+            ReceiveBufferSlot { slot_id: 0, buf_vaddr: 0x1000, buf_len: 4096, lkey: 0 },
+            ReceiveBufferSlot { slot_id: 1, buf_vaddr: 0x2000, buf_len: 4096, lkey: 0 },
+        ];
+        assert_eq!(p.refill_rq(&slots).expect("refill"), 2);
+        assert!(p.enable_optimizations().is_ok());
+    }
+}
+

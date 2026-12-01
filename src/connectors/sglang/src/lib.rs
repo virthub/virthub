@@ -38,8 +38,6 @@ pub enum SglangConnectorError {
     #[error("RMA engine failure: {0}")]
     RmaEngineFailed(#[from] RmaEngineError),
 
-    #[error("Transport communication failed: {0}")]
-    TransportFailed(String),
 
     #[error("Prefix node {0:#x} not found in local registry")]
     PrefixNotFound(u64),
@@ -88,7 +86,11 @@ impl VirthubSglangConnector {
             )))?;
 
         let verbs_config = RdmaEndpointConfig {
-            device_name: Some(config.transport.rdma.device_name.clone()),
+            device_name: if config.transport.rdma.device_name.is_empty() {
+                None
+            } else {
+                Some(config.transport.rdma.device_name.clone())
+            },
             enable_gdr: config.transport.rdma.enable_gdr,
             rq_prepost_count: config.transport.rdma.rq_prepost_count as u32,
             control_immediate: config.transport.rdma.control_immediate,
@@ -217,6 +219,45 @@ impl VirthubSglangConnector {
         }
     }
 
+    /// Deregisters a single prefix's memory region by rkey.
+    pub fn deregister_memory_region(&self, rkey: u32) -> Result<(), SglangConnectorError> {
+        let hash = {
+            let map = self.registered_prefixes.read().unwrap();
+            map.iter()
+                .find(|(_, r)| r.rkey == rkey)
+                .map(|(h, _)| *h)
+        };
+        if let Some(h) = hash {
+            let mut map = self.registered_prefixes.write().unwrap();
+            if map.remove(&h).is_some() {
+                self.rma_engine.deregister_memory_region(rkey)?;
+            }
+            self.prefix_policies.remove(&h);
+            self.prefix_sidecars.remove(&h);
+        }
+        Ok(())
+    }
+
+    /// Closes the connector: deregisters all prefix regions and clears state.
+    pub fn close(&self) -> Result<(), SglangConnectorError> {
+        let hashes: Vec<u64> = self.registered_prefixes.read().unwrap().keys().copied().collect();
+        for h in hashes {
+            let rkey = self
+                .registered_prefixes
+                .read()
+                .unwrap()
+                .get(&h)
+                .map(|r| r.rkey);
+            if let Some(rkey) = rkey {
+                let _ = self.rma_engine.deregister_memory_region(rkey);
+            }
+        }
+        self.registered_prefixes.write().unwrap().clear();
+        self.prefix_policies.clear();
+        self.prefix_sidecars.clear();
+        Ok(())
+    }
+
     /// Get the number of locally registered prefixes.
     pub async fn registered_prefix_count(&self) -> usize {
         self.registered_prefixes.read().unwrap().len()
@@ -324,16 +365,37 @@ mod tests {
         let config = create_test_config();
         let connector = VirthubSglangConnector::new(config).unwrap();
 
-        let peer: SocketAddr = "192.168.1.10:10000".parse().unwrap();
-        let remote_vaddr = 0x7fff_4000_0000;
-        let remote_rkey = 4321;
-        let local_vaddr = 0x7fff_5000_0000;
+        // Real data plane: loopback server with a registered 1 MiB buffer.
+        let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let server = librmashim::RmaTransportEngine::auto_detect(
+            librmashim::RdmaEndpointConfig {
+                bind_addr: Some(listen),
+                ..Default::default()
+            },
+            listen,
+        )
+        .expect("server engine");
         let size = 1024 * 1024;
+        let buf: *mut u8 = Box::into_raw(vec![0x5Au8; size].into_boxed_slice()) as *mut u8;
+        let region = server
+            .register_memory_region(buf as u64, size, None)
+            .expect("register");
+        let peer = loop {
+            if let Some(addr) = server.bound_addr() {
+                break addr;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
 
-        let result = connector
-            .fetch_remote_prefix(peer, remote_vaddr, remote_rkey, local_vaddr, size)
-            .await;
-        assert!(result.is_ok());
+        let dst: *mut u8 = Box::into_raw(vec![0u8; size].into_boxed_slice()) as *mut u8;
+        connector
+            .fetch_remote_prefix(peer, region.vaddr, region.rkey, dst as u64, size)
+            .await
+            .expect("fetch over real transport");
+
+        let got: Box<[u8]> = unsafe { Box::from_raw(std::slice::from_raw_parts_mut(dst, size)) };
+        assert!(got.iter().all(|&b| b == 0x5A), "prefix bytes must cross the wire");
+        connector.close().expect("close");
     }
 
     #[tokio::test]
@@ -343,5 +405,48 @@ mod tests {
 
         let result = connector.unregister_prefix(0x1234).await;
         assert!(matches!(result, Err(SglangConnectorError::PrefixNotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn test_deregister_and_close_are_real() {
+        let config = create_test_config();
+        let connector = VirthubSglangConnector::new(config).expect("connector");
+
+        let h1 = 0xABCD_1234u64;
+        let h2 = 0xDEAD_BEEFu64;
+        let m1 = connector
+            .register_prefix_node(h1, 64, 0x7fff_1000_0000, 4096, 0)
+            .await
+            .expect("register h1");
+        let _m2 = connector
+            .register_prefix_node(h2, 64, 0x7fff_2000_0000, 4096, 0)
+            .await
+            .expect("register h2");
+        assert_eq!(connector.registered_prefix_count().await, 2);
+
+        connector
+            .deregister_memory_region(m1.rkey)
+            .expect("deregister by rkey");
+        assert_eq!(connector.registered_prefix_count().await, 1);
+        assert!(connector.unregister_prefix(h1).await.is_err());
+
+        connector.close().expect("close");
+        assert_eq!(connector.registered_prefix_count().await, 0);
+        assert!(connector.unregister_prefix(h2).await.is_err());
+    }
+
+    #[test]
+    fn test_register_kv_cache_raw_region() {
+        let config = create_test_config();
+        let connector = VirthubSglangConnector::new(config).expect("connector");
+
+        let vaddr = 0x7fff_6000_0000u64;
+        let handle = connector
+            .register_kv_cache(vaddr, 8192, 0)
+            .expect("register kv cache");
+        assert_eq!(handle.vaddr, vaddr);
+        assert_eq!(handle.length, 8192);
+
+        connector.close().expect("close");
     }
 }

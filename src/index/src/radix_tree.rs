@@ -180,11 +180,20 @@ impl ConcurrentRadixTree {
         let mut results = Vec::new();
         let mut curr = start_vaddr;
 
+        // Guard against a zero step (previously an infinite loop) and against
+        // u64 wraparound when stepping.
+        if step == 0 {
+            return results;
+        }
+
         while curr < end_vaddr {
             if let Ok(val) = self.lookup(curr) {
                 results.push((curr, val));
             }
-            curr += step as u64;
+            match curr.checked_add(step as u64) {
+                Some(next) => curr = next,
+                None => break,
+            }
         }
 
         results
@@ -275,5 +284,23 @@ mod tests {
         assert!(tree.lookup(vaddr_4k).is_ok());
         assert!(tree.lookup(vaddr_2m).is_ok());
         assert!(tree.lookup(vaddr_custom).is_ok());
+    }
+
+    #[test]
+    fn test_lookup_range_step_zero_returns_empty() {
+        let tree = ConcurrentRadixTree::new();
+        tree.insert(0x1000, RadixLeafValue { block_key: KvBlockKey::new(1, 1), frame_offset: 0, flags: 0 }).unwrap();
+        // A zero step previously looped forever.
+        let results = tree.lookup_range(0x0, 0xFFFF, 0);
+        assert!(results.is_empty(), "zero step must not loop forever");
+    }
+
+    #[test]
+    fn test_lookup_range_overflow_boundary_terminates() {
+        let tree = ConcurrentRadixTree::new();
+        tree.insert(0x7fff_ffff_ffff_fff0, RadixLeafValue { block_key: KvBlockKey::new(1, 2), frame_offset: 0, flags: 0 }).unwrap();
+        // Start genuinely near u64::MAX: stepping must terminate via checked_add.
+        let results = tree.lookup_range(0xFFFF_FFFF_FFFF_FFF0, u64::MAX, 4096);
+        assert!(results.len() <= 1, "range scan must terminate on overflow");
     }
 }

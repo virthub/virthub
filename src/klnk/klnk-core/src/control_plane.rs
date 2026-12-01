@@ -111,6 +111,19 @@ impl ControlPlaneManager {
         descriptor: MemoryRegionDescriptor,
         metadata: Vec<u8>,
     ) -> Result<(), ControlPlaneError> {
+        self.register_region_owned(descriptor, self.local_node_id, metadata)
+    }
+
+    /// Like [`register_region_with_metadata`](Self::register_region_with_metadata),
+    /// but every page entry is owned by `owner` instead of the local node.
+    /// Replica daemons use this to track remote-owned regions so that
+    /// invalidations from the true owner can be applied.
+    pub fn register_region_owned(
+        &self,
+        descriptor: MemoryRegionDescriptor,
+        owner: NodeId,
+        metadata: Vec<u8>,
+    ) -> Result<(), ControlPlaneError> {
         let region_id = descriptor.region_id;
 
         if self.regions.contains_key(&region_id) {
@@ -125,7 +138,7 @@ impl ControlPlaneManager {
             let entry = Arc::new(DistributedPageEntry::new_with_metadata(
                 curr_addr,
                 page_size,
-                self.local_node_id,
+                owner,
                 metadata.clone(),
             ));
             self.page_states.insert(curr_addr, entry);
@@ -245,6 +258,26 @@ impl ControlPlaneManager {
         self.page_states
             .get(&page_vaddr)
             .map(|entry| entry.replica_holders.clone())
+    }
+
+    /// Applies a remote invalidation: marks the page `Invalid`, removes the
+    /// local node from the reader list, and records the writer's new version
+    /// so the next fetch targets the current generation.
+    pub fn invalidate_page(
+        &self,
+        page_vaddr: u64,
+        new_version: u64,
+        local_node: NodeId,
+    ) -> bool {
+        if let Some(mut entry) = self.page_states.get_mut(&page_vaddr) {
+            let entry = Arc::make_mut(&mut entry);
+            entry.coherence_state = PageCoherenceState::Invalid;
+            entry.version = new_version;
+            entry.replica_holders.retain(|&n| n != local_node);
+            true
+        } else {
+            false
+        }
     }
 
     /// Looks up page coherence info for a **specific** base virtual address.
@@ -405,7 +438,7 @@ mod tests {
     #[tokio::test]
     async fn test_region_registration_lifecycle() {
         let cp = ControlPlaneManager::new(NodeId(1));
-        let region_id = GlobalRegionId { owner_pid: 100, shmid: 1 };
+        let region_id = GlobalRegionId { owner_pid: 100, shmid: 1, vaddr: 0 };
         let descriptor = create_test_descriptor(region_id, 0x7fff_0000_0000, 4 * 1024 * 1024, 2 * 1024 * 1024);
 
         cp.register_region(descriptor.clone()).expect("Registration should succeed");
@@ -422,7 +455,7 @@ mod tests {
     #[tokio::test]
     async fn test_region_registration_with_metadata() {
         let cp = ControlPlaneManager::new(NodeId(1));
-        let region_id = GlobalRegionId { owner_pid: 101, shmid: 2 };
+        let region_id = GlobalRegionId { owner_pid: 101, shmid: 2, vaddr: 0 };
         let descriptor = create_test_descriptor(region_id, 0x7fff_1000_0000, 2 * 1024 * 1024, 4096);
         let metadata = vec![1, 2, 3, 4];
 
@@ -437,7 +470,7 @@ mod tests {
     #[tokio::test]
     async fn test_set_and_get_page_metadata() {
         let cp = ControlPlaneManager::new(NodeId(1));
-        let region_id = GlobalRegionId { owner_pid: 102, shmid: 3 };
+        let region_id = GlobalRegionId { owner_pid: 102, shmid: 3, vaddr: 0 };
         let descriptor = create_test_descriptor(region_id, 0x7fff_2000_0000, 4096, 4096);
         cp.register_region(descriptor).unwrap();
 
@@ -467,7 +500,7 @@ mod tests {
     #[test]
     fn test_version_increment_on_write() {
         let cp = ControlPlaneManager::new(NodeId(1));
-        let region_id = GlobalRegionId { owner_pid: 100, shmid: 1 };
+        let region_id = GlobalRegionId { owner_pid: 100, shmid: 1, vaddr: 0 };
         let descriptor = create_test_descriptor(region_id, 0x7fff_0000_0000, 4096, 4096);
         cp.register_region(descriptor).unwrap();
         let vaddr = 0x7fff_0000_0000;
@@ -487,7 +520,7 @@ mod tests {
     #[test]
     fn test_add_remove_readers() {
         let cp = ControlPlaneManager::new(NodeId(1));
-        let region_id = GlobalRegionId { owner_pid: 100, shmid: 1 };
+        let region_id = GlobalRegionId { owner_pid: 100, shmid: 1, vaddr: 0 };
         let descriptor = create_test_descriptor(region_id, 0x7fff_0000_0000, 4096, 4096);
         cp.register_region(descriptor).unwrap();
         let vaddr = 0x7fff_0000_0000;
@@ -507,12 +540,12 @@ mod tests {
         let cp = ControlPlaneManager::new(NodeId(1));
 
         // 4 KB page region
-        let region_id_4k = GlobalRegionId { owner_pid: 100, shmid: 1 };
+        let region_id_4k = GlobalRegionId { owner_pid: 100, shmid: 1, vaddr: 0 };
         let desc_4k = create_test_descriptor(region_id_4k, 0x1000, 12288, 4096);
         cp.register_region(desc_4k).unwrap();
 
         // 2 MB page region
-        let region_id_2m = GlobalRegionId { owner_pid: 101, shmid: 2 };
+        let region_id_2m = GlobalRegionId { owner_pid: 101, shmid: 2, vaddr: 0 };
         let desc_2m = create_test_descriptor(region_id_2m, 0x200000, 2 * 1024 * 1024, 2 * 1024 * 1024);
         cp.register_region(desc_2m).unwrap();
 
@@ -536,5 +569,52 @@ mod tests {
         let all = cp.get_all_remote_nodes();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].node_id, node2);
+    }
+
+    #[test]
+    fn test_register_region_owned_assigns_remote_owner() {
+        let cp = ControlPlaneManager::new(NodeId(1));
+        let region_id = GlobalRegionId { owner_pid: 100, shmid: 1, vaddr: 0 };
+        let descriptor = create_test_descriptor(region_id, 0x7fff_0000_0000, 8192, 4096);
+
+        // Register with a remote primary owner (replica-side tracking).
+        cp.register_region_owned(descriptor, NodeId(2), vec![7, 7])
+            .unwrap();
+
+        for addr in [0x7fff_0000_0000u64, 0x7fff_0000_1000u64] {
+            let entry = cp.lookup_page_state(addr).expect("page entry must exist");
+            assert_eq!(entry.primary_owner, NodeId(2), "entries must carry the remote owner");
+            assert_eq!(entry.metadata, vec![7, 7]);
+        }
+
+        // Duplicate registration must still be rejected.
+        let descriptor2 = create_test_descriptor(region_id, 0x7fff_0000_0000, 8192, 4096);
+        let err = cp.register_region_owned(descriptor2, NodeId(2), vec![]);
+        assert!(matches!(err, Err(ControlPlaneError::RegionAlreadyExists(_))));
+    }
+
+    #[test]
+    fn test_invalidate_page_applies_version_and_removes_reader() {
+        let cp = ControlPlaneManager::new(NodeId(2));
+        let region_id = GlobalRegionId { owner_pid: 100, shmid: 1, vaddr: 0 };
+        let descriptor = create_test_descriptor(region_id, 0x7fff_0000_0000, 4096, 4096);
+        // Remote-owned page (owner Node 1) with the local node (2) as reader.
+        cp.register_region_owned(descriptor, NodeId(1), vec![]).unwrap();
+        let vaddr = 0x7fff_0000_0000u64;
+        cp.update_page_state(vaddr, PageCoherenceState::SharedRead, NodeId(1));
+        cp.add_reader(vaddr, NodeId(2));
+        cp.add_reader(vaddr, NodeId(3));
+
+        // Remote invalidation with a new version.
+        let ok = cp.invalidate_page(vaddr, 42, NodeId(2));
+        assert!(ok);
+
+        let entry = cp.lookup_page_state(vaddr).unwrap();
+        assert_eq!(entry.coherence_state, PageCoherenceState::Invalid);
+        assert_eq!(entry.version, 42, "the writer's new version must be recorded");
+        assert_eq!(entry.replica_holders, vec![NodeId(3)], "local reader removed");
+
+        // Unknown page -> false.
+        assert!(!cp.invalidate_page(0xdead_beef, 1, NodeId(2)));
     }
 }

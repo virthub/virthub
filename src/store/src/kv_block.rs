@@ -259,7 +259,11 @@ impl KvBlock {
 
     /// Releases reference counter.
     pub fn release(&self) -> u32 {
-        self.ref_count.fetch_sub(1, Ordering::Release)
+        // Saturating release: a double-release cannot underflow below zero
+        // (previously `fetch_sub` could wrap around).
+        self.ref_count
+            .fetch_update(Ordering::Release, Ordering::Relaxed, |v| v.checked_sub(1))
+            .unwrap_or(0)
     }
 
     /// Serializes entire block (header + payload + optional metadata) into a byte vector.
@@ -392,5 +396,14 @@ mod tests {
         clone.payload_mut()[0] = 1;
         assert_eq!(original.payload()[0], 0);
         assert_eq!(clone.payload()[0], 1);
+    }
+
+    #[test]
+    fn test_release_saturates_at_zero() {
+        let block = KvBlock::new(KvBlockKey::new(1, 1), vec![0u8; 16]);
+        // Double release must not underflow the refcount.
+        let _ = block.release();
+        let v = block.release();
+        assert_eq!(v, 0, "release must saturate at zero");
     }
 }

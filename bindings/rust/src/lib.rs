@@ -271,12 +271,18 @@ impl VirthubLmCacheConnector {
         Ok(())
     }
 
-    fn deregister_memory_region(&self, _rkey: u32) -> PyResult<()> {
-        Ok(())
+    fn deregister_memory_region(&self, rkey: u32) -> PyResult<()> {
+        // Real deregistration (previously a silent no-op).
+        self.inner
+            .deregister_memory_region(rkey)
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
     }
 
     fn close(&self) -> PyResult<()> {
-        Ok(())
+        // Real close (previously a silent no-op).
+        self.inner
+            .close()
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
     }
 }
 
@@ -344,12 +350,18 @@ impl VirthubSglangConnector {
         Ok(())
     }
 
-    fn deregister_memory_region(&self, _rkey: u32) -> PyResult<()> {
-        Ok(())
+    fn deregister_memory_region(&self, rkey: u32) -> PyResult<()> {
+        // Real deregistration (previously a silent no-op).
+        self.inner
+            .deregister_memory_region(rkey)
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
     }
 
     fn close(&self) -> PyResult<()> {
-        Ok(())
+        // Real close (previously a silent no-op).
+        self.inner
+            .close()
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
     }
 }
 
@@ -364,4 +376,48 @@ fn _virthub(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<VirthubSglangConnector>()?;
     m.add_class::<SglangPrefixMeta>()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::prelude::*;
+
+    fn write_default_config(path: &std::path::Path) {
+        let cfg = virthub_config::VirthubConfig::default();
+        let text = toml::to_string(&cfg).expect("serialize default config");
+        std::fs::write(path, text).expect("write config");
+    }
+
+    #[test]
+    fn test_pyclass_construction_smoke() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let key = Py::new(py, KvBlockKey::new(7, 9)).expect("KvBlockKey");
+            assert_eq!(key.borrow(py).namespace_id, 7);
+            assert_eq!(key.borrow(py).block_id, 9);
+
+            let tier = Py::new(py, StorageTier::Ssd).expect("StorageTier");
+            assert_eq!(tier.borrow(py).to_rust(), RustStorageTier::Ssd);
+        });
+    }
+
+    #[test]
+    fn test_vllm_connector_construction_and_close_smoke() {
+        pyo3::prepare_freethreaded_python();
+        let path = std::env::temp_dir().join(format!(
+            "virthub_smoke_{}.toml",
+            std::process::id()
+        ));
+        write_default_config(&path);
+
+        Python::with_gil(|py| {
+            let conn = VirthubVllmConnector::new(path.to_string_lossy().into_owned())
+                .expect("construct connector");
+            let obj = Py::new(py, conn).expect("wrap connector");
+            obj.borrow(py).close().expect("close");
+        });
+
+        let _ = std::fs::remove_file(&path);
+    }
 }

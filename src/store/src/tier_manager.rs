@@ -118,14 +118,28 @@ impl StorageTierManager {
     /// Returns `Ok(())` if the allocation succeeds, or `Err` if it would exceed
     /// the tier's maximum capacity.
     pub fn try_allocate(&self, tier: StorageTier, size_bytes: u64) -> Result<(), String> {
-        if !self.can_allocate(tier, size_bytes) {
-            return Err(format!(
-                "Cannot allocate {} bytes in tier {:?}: capacity exceeded",
-                size_bytes, tier
-            ));
+        // Atomic check-and-reserve: previously check-then-act, which raced
+        // under concurrent allocations.
+        let config = self.get_config(tier);
+        let counter = self.get_counter(tier);
+        let mut current = counter.load(Ordering::Relaxed);
+        loop {
+            if current.saturating_add(size_bytes) > config.max_capacity_bytes {
+                return Err(format!(
+                    "Cannot allocate {} bytes in tier {:?}: capacity exceeded",
+                    size_bytes, tier
+                ));
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + size_bytes,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => current = actual,
+            }
         }
-        self.allocate(tier, size_bytes);
-        Ok(())
     }
 
     /// Checks whether `size_bytes` can be allocated in the given tier without
@@ -255,5 +269,43 @@ mod tests {
         assert_eq!(manager.get_usage(StorageTier::Dram), 500);
         assert_eq!(manager.get_usage(StorageTier::Ssd), 500);
         assert_eq!(manager.get_usage(StorageTier::Vram), 3000);
+    }
+
+    #[test]
+    fn test_try_allocate_never_exceeds_capacity() {
+        let manager = StorageTierManager::new();
+        let chunk = 1024 * 1024; // 1 MiB
+        // Fill the default DRAM tier (16 GiB) in 1 GiB steps.
+        let mut allocated = 0u64;
+        while manager.try_allocate(StorageTier::Dram, 1024 * chunk).is_ok() {
+            allocated += 1024 * chunk;
+        }
+        let usage = manager.get_usage(StorageTier::Dram);
+        assert!(
+            usage <= manager.get_config(StorageTier::Dram).max_capacity_bytes,
+            "capacity must hold"
+        );
+        assert_eq!(usage, allocated, "usage must equal the successful reservations");
+        manager.deallocate(StorageTier::Dram, allocated);
+        assert_eq!(manager.get_usage(StorageTier::Dram), 0);
+    }
+
+    #[test]
+    fn test_try_allocate_concurrent_cas_loop() {
+        let manager = std::sync::Arc::new(StorageTierManager::new());
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let m = manager.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..50 {
+                    let _ = m.try_allocate(StorageTier::Dram, 4096);
+                    m.deallocate(StorageTier::Dram, 4096);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(manager.get_usage(StorageTier::Dram), 0, "all allocations released");
     }
 }

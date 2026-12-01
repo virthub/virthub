@@ -35,6 +35,12 @@ pub enum RaftStateError {
 
     #[error("Failed to parse peer string '{0}' to numeric NodeId")]
     InvalidPeerFormat(String),
+
+    #[error("Internal Raft error: {0}")]
+    Internal(String),
+
+    #[error("Serialization failure: {0}")]
+    Serialization(#[from] serde_json::Error),
 }
 
 /// Raft consensus configuration settings loaded from [master.raft]
@@ -134,7 +140,7 @@ pub struct RaftSnapshot {
 }
 
 /// In-memory state structure for a Raft consensus node.
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RaftNodeState {
     /// Local node ID
     pub node_id: NodeId,
@@ -167,7 +173,6 @@ pub struct RaftNodeState {
 pub type CommitCallback = Arc<dyn Fn(&[RaftLogEntry]) + Send + Sync>;
 
 /// Thread-safe Raft Consensus Engine managing state transitions and log replication.
-#[derive(Debug)]
 pub struct RaftEngine {
     config: RaftConfig,
     state: Arc<RwLock<RaftNodeState>>,
@@ -215,8 +220,8 @@ impl RaftEngine {
 
     /// Register a callback to be invoked whenever the commit index advances.
     /// The callback receives the newly committed entries that have not yet been applied.
-    pub fn set_commit_callback(&self, cb: CommitCallback) {
-        let mut guard = self.commit_callback.write().unwrap();
+    pub async fn set_commit_callback(&self, cb: CommitCallback) {
+        let mut guard = self.commit_callback.write().await;
         *guard = Some(cb);
     }
 
@@ -430,7 +435,7 @@ impl RaftEngine {
             state.commit_index = target_index;
 
             // Invoke commit callback if present and if there are new entries.
-            if let Some(ref cb) = *self.commit_callback.read().unwrap() {
+            if let Some(ref cb) = *self.commit_callback.read().await {
                 let new_entries: Vec<RaftLogEntry> = state.log
                     [(old_commit as usize)..(target_index as usize)]
                     .to_vec();
@@ -502,8 +507,8 @@ impl RaftEngine {
             .map_err(|e| RaftStateError::Internal(e.to_string()))?;
         let state: RaftNodeState = serde_json::from_slice(&snapshot.data)
             .map_err(|e| RaftStateError::Internal(e.to_string()))?;
-        *self.state.write().await = state;
         self.term_counter.store(state.current_term, Ordering::Relaxed);
+        *self.state.write().await = state;
         Ok(())
     }
 }
@@ -578,17 +583,21 @@ mod tests {
         let idx2 = engine.propose_lock_release(res_id, pid).await.unwrap();
         assert_eq!(idx2, 2);
 
-        // Commit and verify the callback receives the entries
-        let committed_entries = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        // Commit and verify the callback receives the entries.
+        // (std::sync::Mutex: the callback runs on the runtime thread, where
+        // tokio's blocking_lock would panic.)
+        let committed_entries = Arc::new(std::sync::Mutex::new(Vec::new()));
         let entries_clone = committed_entries.clone();
-        engine.set_commit_callback(Arc::new(move |entries| {
-            let mut guard = entries_clone.blocking_lock();
-            guard.extend_from_slice(entries);
-        }));
+        engine
+            .set_commit_callback(Arc::new(move |entries| {
+                let mut guard = entries_clone.lock().unwrap();
+                guard.extend_from_slice(entries);
+            }))
+            .await;
 
         engine.commit_to_index(2).await.unwrap();
 
-        let guard = committed_entries.lock().await;
+        let guard = committed_entries.lock().unwrap();
         assert_eq!(guard.len(), 2);
         assert!(matches!(guard[0], RaftLogEntry::LockAcquire { resource_id, client_pid } if resource_id == res_id && client_pid == pid));
         assert!(matches!(guard[1], RaftLogEntry::LockRelease { resource_id, client_pid } if resource_id == res_id && client_pid == pid));

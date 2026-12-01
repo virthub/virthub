@@ -136,7 +136,6 @@ pub struct PlacementDecision {
 ///   precision decisions.
 /// - It maintains a memory‑pressure hysteresis state that can be updated
 ///   from the free‑block ratio and used to influence predictor output.
-#[derive(Debug)]
 pub struct ClusterScheduler {
     policy: SchedulingPolicy,
     config: SchedulerConfig,
@@ -146,11 +145,21 @@ pub struct ClusterScheduler {
     predictor: parking_lot::RwLock<Option<Predictor>>,
     /// Current memory‑pressure hysteresis state.
     pressure_state: parking_lot::RwLock<MemoryPressureState>,
+    /// Monotonic allocation counter used to hand out distinct virtual
+    /// addresses (previously every allocation on a node received the same
+    /// synthetic vaddr, guaranteeing aliasing).
+    next_vaddr: AtomicU64,
 }
 
 impl ClusterScheduler {
     /// Instantiates a new `ClusterScheduler` with explicit policy and config.
     pub fn new(policy: SchedulingPolicy, config: SchedulerConfig) -> Arc<Self> {
+        // Guard against shard_count == 0, which previously panicked the
+        // modulo in `place_block`.
+        let mut config = config;
+        if config.shard_count == 0 {
+            config.shard_count = 64;
+        }
         Arc::new(Self {
             policy,
             config,
@@ -158,6 +167,7 @@ impl ClusterScheduler {
             next_rr_index: AtomicU64::new(0),
             predictor: parking_lot::RwLock::new(None),
             pressure_state: parking_lot::RwLock::new(MemoryPressureState::Nominal),
+            next_vaddr: AtomicU64::new(0x7fff_0000_0000),
         })
     }
 
@@ -309,10 +319,13 @@ impl ClusterScheduler {
         }
 
         // Calculate target shard partition ID based on configured shard_count.
-        let shard_id = (selected_id.0 as usize) % self.config.shard_count;
+        let shard_id = (selected_id.0 as usize) % self.config.shard_count.max(1);
 
-        // Base allocation virtual address generation (64-bit aligned).
-        let allocated_vaddr = 0x7fff_0000_0000u64 + (selected_id.0 * 0x10_0000_0000);
+        // Hand out a fresh synthetic virtual address per allocation (previously
+        // every allocation on a node aliased the same base address).
+        let allocated_vaddr = self
+            .next_vaddr
+            .fetch_add(size_bytes.max(4096) as u64, Ordering::Relaxed);
         let target_numa_node = target_numa_hint.unwrap_or(0);
 
         Ok(PlacementDecision {
@@ -432,8 +445,11 @@ mod tests {
         scheduler.update_memory_pressure(10, 100); // mu = 0.90
         assert_eq!(scheduler.current_pressure_state(), MemoryPressureState::Critical);
 
-        // Simulate low pressure
+        // Hysteresis: Critical relaxes to Elevated at < 0.82 (not straight to
+        // Nominal), then Elevated relaxes to Nominal at < 0.70.
         scheduler.update_memory_pressure(90, 100); // mu = 0.10
+        assert_eq!(scheduler.current_pressure_state(), MemoryPressureState::Elevated);
+        scheduler.update_memory_pressure(90, 100); // mu = 0.10 again
         assert_eq!(scheduler.current_pressure_state(), MemoryPressureState::Nominal);
     }
 

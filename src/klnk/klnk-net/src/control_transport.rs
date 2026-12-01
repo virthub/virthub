@@ -60,6 +60,9 @@ pub enum ControlMessagePayload {
         vaddr: u64,
         size: usize,
         flags: u32,
+        /// Primary owner node id for the region's page entries
+        /// (0 = the local node registering the region).
+        owner: u64,
     },
     RegionDeregister {
         pid: u32,
@@ -69,19 +72,43 @@ pub enum ControlMessagePayload {
         region_id: u64,
         offset: u64,
         len: u64,
+        /// Client principal acquiring the lock (previously misused `offset`).
+        pid: u32,
     },
     LockRelease {
         region_id: u64,
         offset: u64,
         len: u64,
+        /// Client principal releasing the lock (previously misused `offset`).
+        pid: u32,
     },
     Heartbeat {
         node_id: u32,
         timestamp: u64,
     },
+    /// A replica node announces that it holds a SharedRead copy of `vaddr`,
+    /// so the owner can record it as a reader for future invalidations.
+    SharedReadAcquire {
+        node_id: u64,
+        vaddr: u64,
+    },
+    /// The owning node announces an exclusive write to `vaddr`: the local
+    /// entry transitions to ExclusiveWrite (version++), and every recorded
+    /// replica holder receives an invalidation with the new version.
+    PageWrite {
+        vaddr: u64,
+        page_size: u64,
+    },
     ResponseAck {
         success: bool,
         message: String,
+    },
+    /// Query the daemon's metadata snapshot (used by tests and tooling).
+    QueryMetadata,
+    /// Response to `QueryMetadata`: bincode-serialized `MetadataSnapshot`.
+    MetadataResponse {
+        version: u64,
+        payload: Vec<u8>,
     },
 }
 
@@ -479,5 +506,61 @@ mod tests {
         let decoded = codec.decode(&mut src).unwrap().unwrap();
         assert_eq!(decoded.len(), 2);
         assert!(matches!(decoded[0], ControlMessagePayload::Heartbeat { node_id: 1, .. }));
+    }
+
+    #[test]
+    fn test_new_variant_bincode_roundtrip() {
+        let cases = vec![
+            ControlMessagePayload::RegionRegister {
+                pid: 42,
+                vaddr: 0x7fff_3000_0000,
+                size: 4096,
+                flags: 0x3,
+                owner: 2,
+            },
+            ControlMessagePayload::SharedReadAcquire { node_id: 2, vaddr: 0x7fff_3000_0000 },
+            ControlMessagePayload::PageWrite { vaddr: 0x7fff_3000_0000, page_size: 4096 },
+            ControlMessagePayload::LockAcquire {
+                region_id: 0x7fff_3000_0000,
+                offset: 111,
+                len: 0,
+                pid: 4242,
+            },
+            ControlMessagePayload::LockRelease {
+                region_id: 0x7fff_3000_0000,
+                offset: 111,
+                len: 0,
+                pid: 4242,
+            },
+        ];
+        for case in cases {
+            let bytes = bincode::serialize(&case).expect("serialize");
+            let back: ControlMessagePayload = bincode::deserialize(&bytes).expect("deserialize");
+            match (case, back) {
+                (
+                    ControlMessagePayload::RegionRegister { pid: p1, vaddr: v1, size: s1, flags: f1, owner: o1 },
+                    ControlMessagePayload::RegionRegister { pid: p2, vaddr: v2, size: s2, flags: f2, owner: o2 },
+                ) => {
+                    assert_eq!((p1, v1, s1, f1, o1), (p2, v2, s2, f2, o2));
+                }
+                (
+                    ControlMessagePayload::SharedReadAcquire { node_id: n1, vaddr: v1 },
+                    ControlMessagePayload::SharedReadAcquire { node_id: n2, vaddr: v2 },
+                ) => assert_eq!((n1, v1), (n2, v2)),
+                (
+                    ControlMessagePayload::PageWrite { vaddr: v1, page_size: s1 },
+                    ControlMessagePayload::PageWrite { vaddr: v2, page_size: s2 },
+                ) => assert_eq!((v1, s1), (v2, s2)),
+                (
+                    ControlMessagePayload::LockAcquire { pid: a1, .. },
+                    ControlMessagePayload::LockAcquire { pid: a2, .. },
+                ) => assert_eq!(a1, a2),
+                (
+                    ControlMessagePayload::LockRelease { pid: a1, .. },
+                    ControlMessagePayload::LockRelease { pid: a2, .. },
+                ) => assert_eq!(a1, a2),
+                _ => panic!("variant mismatch after round-trip"),
+            }
+        }
     }
 }

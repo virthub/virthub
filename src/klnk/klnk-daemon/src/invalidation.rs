@@ -28,7 +28,6 @@
 //! version re‑checks, or left idle if readers poll remote metadata directly.
 
 use klnk_core::control_plane::ControlPlaneManager;
-use klnk_core::domain::PageCoherenceState;
 use librmashim::RmaTransportEngine;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -137,22 +136,42 @@ impl InvalidationBuffer {
     }
 
     /// Writes an entry at index `idx` (local operation, only used in tests).
+    ///
+    /// Ordering contract: the payload fields are written first, a Release
+    /// fence publishes them, and the `valid` flag is committed LAST. A reader
+    /// that observes `valid == 1` with an Acquire load is guaranteed to see
+    /// the full payload. (Previously the flag was written first, allowing
+    /// torn reads of in-flight entries.)
     fn write_entry_raw(&self, idx: u64, valid: u64, vaddr: u64, version: u64, page_size: u64) {
         let offset = 16 + (idx % NUM_ENTRIES as u64) as usize * ENTRY_SIZE;
         unsafe {
-            self.ptr.add(offset).cast::<u64>().write_volatile(valid);
             self.ptr.add(offset + 8).cast::<u64>().write_volatile(vaddr);
             self.ptr.add(offset + 16).cast::<u64>().write_volatile(version);
             self.ptr.add(offset + 24).cast::<u64>().write_volatile(page_size);
             std::sync::atomic::fence(Ordering::Release);
+            // Commit flag written last.
+            self.ptr.add(offset).cast::<u64>().write_volatile(valid);
+        }
+    }
+
+    /// Writes only the commit flag for an entry (the real writer sends this as
+    /// a separate 8‑byte write AFTER the payload, so the payload fields are
+    /// never clobbered).
+    #[cfg(test)]
+    fn commit_entry_raw(&self, idx: u64) {
+        let offset = 16 + (idx % NUM_ENTRIES as u64) as usize * ENTRY_SIZE;
+        unsafe {
+            self.ptr.add(offset).cast::<u64>().write_volatile(1);
         }
     }
 
     /// Processes all pending invalidation messages, calling a callback for each.
     ///
     /// The callback receives `(vaddr, new_version, page_size)` and should return
-    /// `true` if the entry was processed successfully.  Processed entries are
-    /// cleared (valid flag set to 0) and the head pointer is advanced.
+    /// `true` if the entry was processed successfully. Every entry is consumed
+    /// exactly once: even when the callback rejects an entry (e.g. unknown page),
+    /// it is cleared and the head advances, so a single foreign entry can never
+    /// wedge the ring.
     pub fn process_pending<F>(&self, mut callback: F) -> usize
     where
         F: FnMut(u64, u64, u64) -> bool, // (vaddr, version, page_size) -> success
@@ -165,18 +184,15 @@ impl InvalidationBuffer {
         while idx < tail {
             let (valid, vaddr, version, page_size) = self.read_entry_raw(idx);
             if valid == 0 {
-                // Entry not yet fully written or already consumed; stop.
+                // Entry not yet fully committed (or already consumed); stop.
                 break;
             }
-            if callback(vaddr, version, page_size) {
-                // Clear the entry after successful processing.
-                self.write_entry_raw(idx, 0, 0, 0, 0);
-                processed += 1;
-                idx += 1;
-            } else {
-                // Callback rejected; keep entry and stop to avoid reordering issues.
-                break;
-            }
+            let _ = callback(vaddr, version, page_size);
+            // Clear the entry after processing regardless of the callback
+            // outcome, so the head always makes progress.
+            self.write_entry_raw(idx, 0, 0, 0, 0);
+            processed += 1;
+            idx += 1;
         }
 
         if processed > 0 {
@@ -241,13 +257,10 @@ pub async fn start_invalidation_poller(
                 // Use the exact base address for lookup (variable‑sized coherence).
                 if let Some(entry) = control_plane.lookup_page_state(vaddr) {
                     if entry.primary_owner != local_node {
-                        // Mark as Invalid so next access triggers a re‑fetch.
-                        control_plane.update_page_state(
-                            vaddr,
-                            PageCoherenceState::Invalid,
-                            entry.primary_owner,
-                        );
-                        control_plane.remove_reader(vaddr, local_node);
+                        // Mark as Invalid, record the writer's new version, and
+                        // drop us from the reader list so the next access
+                        // re‑fetches the current generation.
+                        control_plane.invalidate_page(vaddr, new_version, local_node);
                         debug!(
                             "Invalidated page 0x{:x} (size {}), new version {}",
                             vaddr, page_size, new_version
@@ -258,11 +271,11 @@ pub async fn start_invalidation_poller(
                             "Received invalidation for own page 0x{:x}; ignoring",
                             vaddr
                         );
-                        false
+                        true // consume the entry so the ring cannot wedge
                     }
                 } else {
                     warn!("Invalidation for unknown page 0x{:x}; ignoring", vaddr);
-                    false
+                    true // consume the entry so the ring cannot wedge
                 }
             });
         }
@@ -335,5 +348,52 @@ mod tests {
         }
         // Next write should fail
         assert!(!buf.write_entry(0xFFFF_0000, 999, 4096));
+    }
+
+    #[test]
+    fn test_entry_not_consumed_before_commit_flag() {
+        // The commit protocol: payload is written first with valid=0, then the
+        // commit flag (valid=1) is written as a separate flag-only write, and
+        // only then is the tail advanced. A reader must NOT observe an entry
+        // whose flag is still 0.
+        let buf = InvalidationBuffer::new();
+
+        // Mid-flight writer state: payload present, flag 0, tail not advanced.
+        buf.write_entry_raw(0, 0, 0x1000, 5, 4096);
+        assert_eq!(
+            buf.process_pending(|_, _, _| panic!("uncommitted entry must not be consumed")),
+            0
+        );
+
+        // Flag-only commit (does not clobber the payload), then publish.
+        buf.commit_entry_raw(0);
+        buf.tail_atomic().store(1, Ordering::Release);
+
+        let mut seen = Vec::new();
+        let processed = buf.process_pending(|vaddr, version, page_size| {
+            seen.push((vaddr, version, page_size));
+            true
+        });
+        assert_eq!(processed, 1);
+        assert_eq!(seen, vec![(0x1000, 5, 4096)], "payload must survive the flag-only commit");
+        assert_eq!(buf.process_pending(|_, _, _| panic!("entry consumed once")), 0);
+    }
+
+    #[test]
+    fn test_rejected_entries_do_not_wedge_the_ring() {
+        // Even when the consumer rejects entries (unknown pages), the head
+        // must advance so a single foreign entry cannot livelock the poller.
+        let buf = InvalidationBuffer::new();
+        assert!(buf.write_entry(0x1000, 1, 4096));
+        assert!(buf.write_entry(0x2000, 2, 4096));
+
+        let mut rejected = 0;
+        let processed = buf.process_pending(|_, _, _| {
+            rejected += 1;
+            false // consumer rejects everything
+        });
+        assert_eq!(processed, 2, "both entries consumed despite rejection");
+        assert_eq!(rejected, 2, "callback invoked for both entries");
+        assert_eq!(buf.process_pending(|_, _, _| panic!("ring must be empty")), 0);
     }
 }

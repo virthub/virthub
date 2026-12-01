@@ -30,11 +30,19 @@ pub struct GlobalRegionId {
     pub owner_pid: u32,
     /// System V shmid (-1 if created via POSIX mmap).
     pub shmid: i32,
+    /// Base virtual address of the region. Carries the region discriminator
+    /// for POSIX mmap regions (where shmid is -1), so multiple regions from
+    /// the same process remain distinguishable.
+    pub vaddr: u64,
 }
 
 impl fmt::Display for GlobalRegionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Region(PID:{}, SHMID:{})", self.owner_pid, self.shmid)
+        if self.shmid < 0 {
+            write!(f, "Region(PID:{}, VADDR:0x{:x})", self.owner_pid, self.vaddr)
+        } else {
+            write!(f, "Region(PID:{}, SHMID:{})", self.owner_pid, self.shmid)
+        }
     }
 }
 
@@ -241,7 +249,7 @@ mod tests {
     #[test]
     fn test_memory_region_range_check() {
         let descriptor = MemoryRegionDescriptor {
-            region_id: GlobalRegionId { owner_pid: 100, shmid: 1 },
+            region_id: GlobalRegionId { owner_pid: 100, shmid: 1, vaddr: 0 },
             main_vaddr: 0x7fff_0000_0000,
             region_size: 4 * 1024 * 1024, // 4MB
             staging_vaddr: 0x7fff_1000_0000,

@@ -20,7 +20,8 @@ import logging
 import os
 import threading
 import importlib
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import toml
 
@@ -55,6 +56,23 @@ def _get_kv_connector_base():
         return object
 
 _KVConnectorBase = _get_kv_connector_base()
+
+
+@dataclass
+class KVBlockTransferInfo:
+    """Generic per-block transfer descriptor for a variable-size KV cache.
+
+    ``size_bytes`` is the block's actual byte footprint (which may vary per
+    block when a precision-aware backend stores blocks at different widths).
+    ``metadata`` is an opaque sidecar blob (e.g. serialized precision/scale
+    tables) that virthub moves alongside the bytes but never interprets.
+
+    This keeps virthub format-agnostic: the backend decides the byte size and
+    the metadata schema, and virthub just transfers both.
+    """
+
+    size_bytes: int
+    metadata: bytes = b""
 
 
 class _StubRustConnector:
@@ -184,7 +202,20 @@ def _get_native_client(config_dict: Dict[str, Any]) -> Any:
     global _native_client_singleton
     with _native_client_lock:
         if _native_client_singleton is None:
-            config_path = _config_dict_to_path(config_dict)
+            # Merge the caller's dict over the complete section defaults:
+            # the Rust parser requires every TOML section, while callers
+            # commonly pass flat keys such as `data_bind_addr` that belong
+            # in [general].
+            merged = _default_config_dict()
+            flat_keys = set(merged.get("general", {}).keys())
+            for key, value in (config_dict or {}).items():
+                if key in merged and isinstance(value, dict):
+                    merged[key].update(value)
+                elif key in flat_keys:
+                    merged["general"][key] = value
+                else:
+                    merged[key] = value
+            config_path = _config_dict_to_path(merged)
             try:
                 _native_client_singleton = _RustClient(config_path)
             finally:
@@ -209,13 +240,44 @@ class _BaseConnector(_KVConnectorBase):
         self.kv_caches = None
         self._host_xfer_ops = None
         self._handshake_metadata = None
+        # Backend-provided hook: block_id -> KVBlockTransferInfo(size, metadata).
+        self._transfer_info_provider: Optional[Callable[[int], KVBlockTransferInfo]] = None
 
     def _create_client(self):
         if _RUST_AVAILABLE:
             config_dict = self.config if isinstance(self.config, dict) else _default_config_dict()
-            return _get_native_client(config_dict)
-        else:
-            return _StubRustConnector(self.config)
+            try:
+                return _get_native_client(config_dict)
+            except Exception as e:
+                logger.warning(
+                    "Rust Virthub client unavailable (%s); using in-memory stub.", e
+                )
+        return _StubRustConnector(self.config)
+
+    def set_block_transfer_info_provider(
+        self, provider: Optional[Callable[[int], KVBlockTransferInfo]]
+    ) -> None:
+        """Register a backend callback that supplies per-block transfer info.
+
+        The provider maps a physical ``block_id`` to a ``KVBlockTransferInfo``
+        (variable byte size + opaque metadata). When it is set, save/load
+        operations use the backend-provided size/metadata instead of the
+        vLLM block's fixed page size. When it is None (the default), virthub
+        falls back to the block's fixed page size and empty metadata.
+        """
+        self._transfer_info_provider = provider
+
+    def get_block_transfer_info(self, block: Any) -> KVBlockTransferInfo:
+        """Return the transfer descriptor for a block (variable size + sidecar)."""
+        block_id = getattr(block, "block_id", 0)
+        if self._transfer_info_provider is not None:
+            info = self._transfer_info_provider(block_id)
+            if info is not None:
+                return info
+        return KVBlockTransferInfo(
+            size_bytes=getattr(block, "size", 0),
+            metadata=b"",
+        )
 
     @property
     def prefer_cross_layer_blocks(self) -> bool:
@@ -253,14 +315,29 @@ class _BaseConnector(_KVConnectorBase):
             block_id = getattr(block, "block_id", 0)
             if block_id == 0:
                 continue
+            info = self.get_block_transfer_info(block)
             if self._client:
                 meta = self._client.register_kv_block(
                     block_id=block_id,
                     vaddr=block.gpu_ptr,
-                    size=block.size,
+                    size=info.size_bytes,
                     gpu_device_id=worker.device_id,
                 )
-                self.block_map[block.block_id] = meta
+                # Native metas are pyclass objects, stub metas are dicts;
+                # normalize so the rest of the adapter works with both.
+                if isinstance(meta, dict):
+                    entry = dict(meta)
+                else:
+                    entry = {
+                        "block_id": meta.block_id,
+                        "vaddr": meta.vaddr,
+                        "size_bytes": meta.size_bytes,
+                        "gpu_device_id": meta.gpu_device_id,
+                        "rkey": meta.rkey,
+                        "lkey": meta.lkey,
+                    }
+                entry["metadata"] = info.metadata
+                self.block_map[block.block_id] = entry
 
     def start_load_kv(self, kv_blocks, worker=None):
         # vLLM calls with a single forward_context argument;
@@ -274,12 +351,18 @@ class _BaseConnector(_KVConnectorBase):
                 continue
             meta = self.block_map[block_id]
             if self._client:
+                # Native metas carry no node_addr; fall back to the configured
+                # data-plane address (stub metas include node_addr).
+                peer = meta.get("node_addr") if isinstance(meta, dict) else None
+                if not peer:
+                    cfg = self.config if isinstance(self.config, dict) else {}
+                    peer = cfg.get("data_bind_addr", "127.0.0.1:19001")
                 self._client.swap_in_remote_block(
-                    peer_addr=meta["node_addr"],
-                    remote_vaddr=meta["vaddr"],
-                    remote_rkey=meta["rkey"],
+                    peer_addr=peer,
+                    remote_vaddr=meta["vaddr"] if isinstance(meta, dict) else meta.vaddr,
+                    remote_rkey=meta["rkey"] if isinstance(meta, dict) else meta.rkey,
                     local_vaddr=block.gpu_ptr,
-                    size_bytes=meta["size_bytes"],
+                    size_bytes=meta["size_bytes"] if isinstance(meta, dict) else meta.size_bytes,
                 )
 
     def get_num_new_matched_tokens(self, request_meta, *args, **kwargs):
@@ -336,12 +419,24 @@ class VirthubKVConnectorV2(_BaseConnector):
 
 _version_env = os.environ.get("VIRTHUB_VLLM_CONNECTOR_VERSION", "auto").lower()
 
+
+def _detect_default_connector():
+    """Real V1/V2 auto-selection: prefer the V2 adapter when vLLM's V1 engine
+    is importable, otherwise fall back to V1 (previously 'auto' was hard-coded
+    to V1)."""
+    try:
+        importlib.import_module("vllm.v1.engine")
+        return VirthubKVConnectorV2
+    except Exception:
+        return VirthubKVConnectorV1
+
+
 if _version_env == "v1":
     VirthubKVConnector = VirthubKVConnectorV1
 elif _version_env == "v2":
     VirthubKVConnector = VirthubKVConnectorV2
 else:
-    VirthubKVConnector = VirthubKVConnectorV1
+    VirthubKVConnector = _detect_default_connector()
 
 __all__ = [
     "VirthubKVConnector",

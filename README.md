@@ -6,46 +6,45 @@
 
 ---
 
-## Architecture Overview
+## 🏗️ Architecture Overview
 
 ```
-  +-------------------------------------------------+
-  |              LLM Inference Runtime              |
-  |        (vLLM / SGLang / LMCache Engines)        |
-  +-------------------------------------------------+
-                            |
-                 [ Integration Connectors ]
-                            |
-  +-------------------------------------------------+
-  |                     VIRTHUB                     |
-  |                                                 |
-  |  * Master & Scheduler (Raft, NUMA Placement)    |
-  |  * Indexing Subsystem (RobinHood, Radix)        |
-  |  * Multi-Tier Store   (VRAM / DRAM / NVMe)      |
-  |  * Precision Predictor (Allocation‑Time, SIMD)  |
-  |  * PSP‑KV Format Manager (Basic/Enhanced/BT‑KV) |
-  |                                                 |
-  |  +-------------------------------------------+  |
-  |  |         KLNK Engine (klnk-daemon)         |  |
-  |  |   - Zero-copy UFFDIO_MOVE                 |  |
-  |  |   - eBPF Telemetry (stride detection)     |  |
-  |  |   - Prefetch Engine (speculative RDMA)    |  |
-  |  |   - Batch fault processing                |  |
-  |  |   - RDMA-based invalidation & versioned   |  |
-  |  |     coherence for distributed DSM         |  |
-  |  +-------------------------------------------+  |
-  +-------------------------+-----------------------+
-                            |
-               [ librmashim Transport Layer ]
-                            |
-  +-------------------------------------------------+
-  |      Hardware: RDMA (Verbs/GDR) / TCP io_uring  |
-  +-------------------------------------------------+
+┌────────────────────────────────────────────────┐
+│             LLM Inference Runtime              │
+│            vLLM · SGLang · LMCache             │
+└────────────────────────┬───────────────────────┘
+                         │  connectors (Rust)
+                         │  + Python bindings
+                         ▼
+┌────────────────────────────────────────────────┐
+│                    VIRTHUB                     │
+│                                                │
+│       master · index · multi-tier store        │
+│       (Raft + scheduler · hash + radix ·       │
+│              VRAM / DRAM / NVMe)               │
+│      precision predictor · PSP-KV formats      │
+│                                                │
+│  ┌──────────────────────────────────────────┐  │
+│  │        KLNK engine (klnk-daemon)         │  │
+│  │          UFFD paging · prefetch          │  │
+│  │    invalidation + versioned coherence    │  │
+│  └──────────────────────────────────────────┘  │
+└────────────────────────┬───────────────────────┘
+                         │  librmashim transport
+                         ▼
+┌────────────────────────────────────────────────┐
+│  Hardware: RDMA (Verbs/GDR) · TCP data plane   │
+└────────────────────────────────────────────────┘
 ```
+
+- **Connectors** integrate the inference engines (vLLM, SGLang, LMCache).
+- **Virthub core** manages the KV cache: the master (Raft + NUMA-aware scheduler), the index (Robin Hood hash, radix tree), the multi-tier store (L0 VRAM / L1 DRAM / L2 NVMe), and the allocation-time precision predictor (PSP-KV formats).
+- **KLNK engine** (klnk-daemon) handles zero-copy page movement (`UFFDIO_MOVE`), eBPF stride telemetry, speculative prefetch, and RDMA-based invalidation with versioned coherence.
+- **librmashim** is the transport layer (RDMA Verbs/GDR, with a TCP data-plane fallback).
 
 ---
 
-## Key Components & Crate Layout
+## 🧩 Key Components & Crate Layout
 
 | Component Directory | Module Crate | Functionality & Role |
 | --- | --- | --- |
@@ -68,7 +67,7 @@
 
 ---
 
-## DSM–KV Cache Decoupling
+## 🤝 DSM–KV Cache Decoupling
 
 The distributed shared memory (DSM) core is **completely decoupled** from the KV‑cache management layer.
 
@@ -85,7 +84,7 @@ This design:
 
 ---
 
-## PSP‑KV Formats and Precision Prediction
+## 🎯 PSP‑KV Formats and Precision Prediction
 
 Virthub includes **precision‑scalable paged KV‑cache (PSP‑KV)** support.
 
@@ -106,7 +105,7 @@ Virthub includes **precision‑scalable paged KV‑cache (PSP‑KV)** support.
 
 ## 🚀 Getting Started
 
-### 1. Install Dependencies
+### 1. 📦 Install Dependencies
 
 The [`install.sh`](./install.sh) script installs all system packages, Rust, and Python dependencies.  
 It also builds the native Rust extension (`_virthub`) automatically via `maturin`.
@@ -120,13 +119,13 @@ It also builds the native Rust extension (`_virthub`) automatically via `maturin
 
 The Python virtual environment is created at `.venv/` and activated automatically by `run.sh` for Python tests.
 
-### 2. Build the Workspace
+### 2. 🔨 Build the Workspace
 
 ```bash
 cargo build --release --workspace
 ```
 
-### 3. Configuration (`conf/virthub.toml`)
+### 3. ⚙️ Configuration (`conf/virthub.toml`)
 
 Virthub uses a central TOML configuration file. Below is an example with all major sections, including the new `[vllm]` and `[precision]` blocks:
 
@@ -208,7 +207,7 @@ critical_relax_threshold = 0.82
 For a **multi‑node cluster**, use the ready‑to‑use example in `conf/cluster.toml`.  
 See [docs/MULTI_NODE.md](docs/MULTI_NODE.md) for step‑by‑step instructions.
 
-### 4. Running the Service Daemon
+### 4. 🖥️ Running the Service Daemon
 
 ```bash
 export VIRTHUB_CONFIG="conf/virthub.toml"
@@ -225,11 +224,11 @@ You can also start a local 3‑node cluster for testing:
 
 ---
 
-## Python Bindings
+## 🐍 Python Bindings
 
 The Python bindings are located in [`bindings/python/`](./bindings/python/). They provide connectors for vLLM, SGLang, and LMCache. When the native Rust client is not built, **in‑memory stubs** are automatically used, allowing tests and development without RDMA hardware.
 
-### Installation
+### 📥 Installation
 
 The bindings are installed automatically by `install.sh`. To install manually:
 
@@ -238,7 +237,7 @@ cd bindings/python
 pip install -e .[dev]   # install with test dependencies
 ```
 
-### Usage
+### 🛠️ Usage
 
 ```python
 from virthub.vllm import VirthubKVConnector      # auto-selects V1 or V2 adapter
@@ -253,11 +252,11 @@ meta = connector.save_kv_layer(...)   # or pre_forward/post_forward for V2
 
 ---
 
-## Framework Integration Examples (Rust)
+## 🔗 Framework Integration Examples (Rust)
 
 > **Note:** The crate names in Rust use underscores, e.g., `virthub_connector_vllm`, `virthub_connector_sglang`, `virthub_connector_lmcache`.
 
-### 1. vLLM (PagedAttention KV-Cache Swapping)
+### 1. ⚡ vLLM (PagedAttention KV-Cache Swapping)
 
 ```rust
 use virthub_config::VirthubConfig;
@@ -279,7 +278,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### 2. SGLang (RadixAttention Prefix Sharing)
+### 2. 🌳 SGLang (RadixAttention Prefix Sharing)
 
 ```rust
 use virthub_config::VirthubConfig;
@@ -302,7 +301,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### 3. LMCache (Hierarchical KV Chunk Storage)
+### 3. 🗄️ LMCache (Hierarchical KV Chunk Storage)
 
 ```rust
 use virthub_config::VirthubConfig;
@@ -328,7 +327,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ---
 
-## Testing
+## 🧪 Testing
 
 Virthub uses a unified `run.sh` script to run both Rust and Python tests. The Python tests use **in‑memory stubs** when the Rust client is not available, so they can run immediately after installation.
 
@@ -351,7 +350,7 @@ Virthub uses a unified `run.sh` script to run both Rust and Python tests. The Py
 
 ---
 
-## Further Documentation
+## 📖 Further Documentation
 
 - [Multi‑Node Deployment Guide](docs/MULTI_NODE.md) – set up a cluster with multiple daemons.
 - [vLLM Integration Guide](docs/VLLM_INTEGRATION.md) – connect vLLM to Virthub.
@@ -362,6 +361,6 @@ Virthub uses a unified `run.sh` script to run both Rust and Python tests. The Py
 
 ---
 
-## License
+## 📄 License
 
 This project is licensed under the [MIT License](LICENSE).

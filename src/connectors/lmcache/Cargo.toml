@@ -10,7 +10,6 @@ description = "Virthub memory tiering and disaggregation connector for LMCache f
 
 [dependencies]
 # Internal Workspace Dependencies
-klnk-core = { path = "../../klnk/klnk-core" }
 librmashim = { path = "../../klnk/librmashim" }
 virthub_config = { path = "../../config" }
 store = { path = "../../store" }

@@ -174,6 +174,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         region_id: GlobalRegionId {
             owner_pid: 100,
             shmid: 1,
+            vaddr: 0x7fff_0000_0000,
         },
         base_vaddr: 0x7fff_0000_0000,
         size: 2 * 1024 * 1024,

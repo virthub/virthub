@@ -9,8 +9,19 @@ license.workspace = true
 description = "Central Master Coordinator node managing cluster membership and global metadata"
 
 [dependencies]
+# Internal workspace dependencies
+klnk-core = { path = "../klnk/klnk-core" }
+precision = { path = "../precision" }
+virthub_config = { path = "../config" }
+
 # Async Runtime & Synchronization
 tokio = { workspace = true, features = ["sync", "macros", "rt-multi-thread", "time"] }
+dashmap = { workspace = true }
+parking_lot = { workspace = true }
+
+# Serialization
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 
 # Error Handling & Telemetry
 thiserror = { workspace = true }

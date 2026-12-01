@@ -1,182 +1,158 @@
 // tests/connector_flow_test.rs
+//
+// Integration test: drives all three connectors against a REAL socket
+// data-plane server (in-process loopback) and verifies that actual bytes
+// cross the transport — register/swap-in for vLLM, prefix fetch for SGLang,
+// chunk fetch + local recording for LMCache — plus negative rkey rejection.
+//
+// Runs from the repository root (reads conf/virthub.toml).
 
 use std::net::SocketAddr;
-use std::path::Path;
-use lmcache::VirthubLmCacheConnector;
-use sglang::VirthubSglangConnector;
+use std::time::Duration;
+
+use librmashim::{RdmaEndpointConfig, RmaTransportEngine};
 use store::kv_block::KvBlockKey;
-use store::tier_manager::StorageTier;
 use virthub_config::VirthubConfig;
-use vllm::VirthubVllmConnector;
+use virthub_connector_lmcache::VirthubLmCacheConnector;
+use virthub_connector_sglang::VirthubSglangConnector;
+use virthub_connector_vllm::VirthubVllmConnector;
 
 const CONFIG_FILE_PATH: &str = "conf/virthub.toml";
+const PATTERN: u8 = 0xAB;
+const BLOCK_SIZE: usize = 2 * 1024 * 1024; // 2 MiB
 
-/// Helper function to clone config and set node ID and bind address for simulated peer nodes.
-fn create_peer_config(base_config: &VirthubConfig, node_id_str: &str, bind_addr: &str) -> VirthubConfig {
-    let mut peer_config = base_config.clone();
-    peer_config.general.node_id = node_id_str.to_string();
-    peer_config.general.data_bind_addr = bind_addr.to_string();
-    peer_config
+fn load_config() -> VirthubConfig {
+    assert!(
+        std::path::Path::new(CONFIG_FILE_PATH).exists(),
+        "Configuration file {} does not exist!",
+        CONFIG_FILE_PATH
+    );
+    VirthubConfig::load_from_file(CONFIG_FILE_PATH)
+        .expect("conf/virthub.toml should be successfully loaded and parsed")
+}
+
+/// Starts a real data-plane server on loopback with a 2 MiB pattern buffer.
+async fn start_server() -> (std::sync::Arc<RmaTransportEngine>, SocketAddr, u64, u32) {
+    let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let engine = RmaTransportEngine::auto_detect(
+        RdmaEndpointConfig {
+            bind_addr: Some(listen),
+            ..Default::default()
+        },
+        listen,
+    )
+    .expect("server engine");
+
+    let buf: &'static mut [u8] = Box::leak(vec![PATTERN; BLOCK_SIZE].into_boxed_slice());
+    let vaddr = buf.as_ptr() as u64;
+    let region = engine
+        .register_memory_region(vaddr, buf.len(), None)
+        .expect("register pattern buffer");
+
+    // The listener binds on a spawned task; wait for the real address.
+    for _ in 0..100 {
+        if let Some(addr) = engine.bound_addr() {
+            return (engine, addr, region.vaddr, region.rkey);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("data-plane listener did not bind in time");
 }
 
 #[tokio::test]
 async fn test_vllm_multi_node_kv_swap_flow() {
-    assert!(Path::new(CONFIG_FILE_PATH).exists());
-    let base_config = VirthubConfig::load_from_file(CONFIG_FILE_PATH).expect("Failed to load config");
+    let config = load_config();
+    let (_server, server_addr, remote_vaddr, remote_rkey) = start_server().await;
 
-    // Node 1: Primary Inference Worker (0.0.0.0:61001)
-    let node1_config = create_peer_config(&base_config, "node-1", "127.0.0.1:61001");
-    let primary_vllm = VirthubVllmConnector::new(node1_config)
-        .expect("Primary vLLM connector initialization failed");
+    let connector =
+        VirthubVllmConnector::new(config).expect("vLLM connector initialization failed");
 
-    // Node 2: Secondary Replica Worker (0.0.0.0:61002)
-    let node2_config = create_peer_config(&base_config, "node-2", "127.0.0.1:61002");
-    let replica_vllm = VirthubVllmConnector::new(node2_config)
-        .expect("Replica vLLM connector initialization failed");
-
-    // 1. Primary node registers a local PagedAttention KV-cache block (2MB)
-    let block_id = 42;
-    let primary_vaddr = 0x7fff_1000_0000u64;
-    let block_size = 2 * 1024 * 1024; // 2MB
-
-    let primary_meta = primary_vllm
-        .register_kv_block(block_id, primary_vaddr, block_size, 0)
+    // Swap the remote block into a raw local destination (no live Rust
+    // reference may alias memory the transport writes through raw pointers).
+    let dst: *mut u8 = Box::into_raw(vec![0u8; BLOCK_SIZE].into_boxed_slice()) as *mut u8;
+    connector
+        .swap_in_remote_block(server_addr, remote_vaddr, remote_rkey, dst as u64, BLOCK_SIZE)
         .await
-        .expect("Primary block registration should succeed");
+        .expect("swap-in should succeed over the socket data plane");
 
-    assert_eq!(primary_meta.block_id, block_id);
-    assert_eq!(primary_vllm.registered_block_count().await, 1);
-
-    // 2. Replica node initiates a zero-copy remote block fetch (swap-in) from Primary
-    let replica_peer_addr: SocketAddr = "127.0.0.1:61001".parse().unwrap();
-    let replica_vaddr = 0x7fff_2000_0000u64;
-
-    let swap_result = replica_vllm
-        .swap_in_remote_block(
-            replica_peer_addr,
-            primary_meta.vaddr,
-            primary_meta.rkey,
-            replica_vaddr,
-            block_size,
-        )
-        .await;
-
-    assert!(swap_result.is_ok(), "Remote KV block swap-in should succeed");
-
-    // 3. Primary node evicts block when sequence finishes
-    primary_vllm
-        .unregister_kv_block(block_id)
-        .await
-        .expect("Unregistration should succeed");
-    assert_eq!(primary_vllm.registered_block_count().await, 0);
+    let local: Box<[u8]> = unsafe { Box::from_raw(std::slice::from_raw_parts_mut(dst, BLOCK_SIZE)) };
+    assert!(
+        local.iter().all(|&b| b == PATTERN),
+        "remote block bytes must actually be moved into the local buffer"
+    );
+    connector.close().expect("close");
 }
 
 #[tokio::test]
-async fn test_sglang_radix_attention_prefix_sharing_flow() {
-    assert!(Path::new(CONFIG_FILE_PATH).exists());
-    let base_config = VirthubConfig::load_from_file(CONFIG_FILE_PATH).expect("Failed to load config");
+async fn test_sglang_prefix_fetch_flow() {
+    let config = load_config();
+    let (_server, server_addr, remote_vaddr, remote_rkey) = start_server().await;
 
-    let node1_config = create_peer_config(&base_config, "node-1", "127.0.0.1:62001");
-    let node1_sglang = VirthubSglangConnector::new(node1_config)
-        .expect("Node 1 SGLang connector creation failed");
+    let connector =
+        VirthubSglangConnector::new(config).expect("SGLang connector initialization failed");
 
-    let node2_config = create_peer_config(&base_config, "node-2", "127.0.0.1:62002");
-    let node2_sglang = VirthubSglangConnector::new(node2_config)
-        .expect("Node 2 SGLang connector creation failed");
-
-    // 1. Node 1 registers a common system prompt prefix in RadixAttention tree
-    let prefix_hash = 0xDEAD_BEEF_CAFE_0001u64;
-    let token_count = 128;
-    let node1_vaddr = 0x7fff_3000_0000u64;
-    let size_bytes = 1024 * 1024; // 1MB
-
-    let prefix_meta = node1_sglang
-        .register_prefix_node(prefix_hash, token_count, node1_vaddr, size_bytes, 0)
+    let dst: *mut u8 = Box::into_raw(vec![0u8; BLOCK_SIZE].into_boxed_slice()) as *mut u8;
+    connector
+        .fetch_remote_prefix(server_addr, remote_vaddr, remote_rkey, dst as u64, BLOCK_SIZE)
         .await
-        .expect("Prefix registration should succeed");
+        .expect("prefix fetch should succeed over the socket data plane");
 
-    assert_eq!(prefix_meta.prefix_hash, prefix_hash);
-    assert_eq!(node1_sglang.registered_prefix_count().await, 1);
-
-    // 2. Node 2 encounters the same prompt prefix hash -> fetches cached KV tensor via RDMA
-    let peer_addr: SocketAddr = "127.0.0.1:62001".parse().unwrap();
-    let node2_local_vaddr = 0x7fff_4000_0000u64;
-
-    let fetch_res = node2_sglang
-        .fetch_remote_prefix(
-            peer_addr,
-            prefix_meta.vaddr,
-            prefix_meta.rkey,
-            node2_local_vaddr,
-            size_bytes,
-        )
-        .await;
-
-    assert!(fetch_res.is_ok(), "Remote RadixAttention prefix fetch should succeed");
-
-    // 3. Node 2 caches the prefix metadata locally
-    node2_sglang
-        .register_prefix_node(prefix_hash, token_count, node2_local_vaddr, size_bytes, 0)
-        .await
-        .expect("Node 2 local prefix caching should succeed");
-
-    assert_eq!(node2_sglang.registered_prefix_count().await, 1);
+    let local: Box<[u8]> = unsafe { Box::from_raw(std::slice::from_raw_parts_mut(dst, BLOCK_SIZE)) };
+    assert!(
+        local.iter().all(|&b| b == PATTERN),
+        "remote prefix bytes must actually be moved into the local buffer"
+    );
+    connector.close().expect("close");
 }
 
 #[tokio::test]
-async fn test_lmcache_tiered_chunk_sharing_flow() {
-    assert!(Path::new(CONFIG_FILE_PATH).exists());
-    let base_config = VirthubConfig::load_from_file(CONFIG_FILE_PATH).expect("Failed to load config");
+async fn test_lmcache_chunk_fetch_and_local_recording() {
+    let config = load_config();
+    let (_server, server_addr, remote_vaddr, remote_rkey) = start_server().await;
 
-    let node1_config = create_peer_config(&base_config, "node-1", "127.0.0.1:63001");
-    let node1_lmcache = VirthubLmCacheConnector::new(node1_config)
-        .expect("Node 1 LMCache connector creation failed");
+    let connector =
+        VirthubLmCacheConnector::new(config).expect("LMCache connector initialization failed");
 
-    let node2_config = create_peer_config(&base_config, "node-2", "127.0.0.1:63002");
-    let node2_lmcache = VirthubLmCacheConnector::new(node2_config)
-        .expect("Node 2 LMCache connector creation failed");
-
-    // 1. Node 1 stores a chunk in multi-tier storage
-    let chunk_key = KvBlockKey::new(100, 500);
-    let payload = vec![0x77u8; 4096]; // 4KB chunk
-    let node1_vaddr = 0x7fff_5000_0000u64;
-
-    let chunk_meta = node1_lmcache
-        .put_chunk(chunk_key, StorageTier::Dram, 0, payload.clone(), node1_vaddr, 4096)
+    let key = KvBlockKey::new(1, 500);
+    let dst: *mut u8 = Box::into_raw(vec![0u8; BLOCK_SIZE].into_boxed_slice()) as *mut u8;
+    connector
+        .fetch_remote_chunk(key, server_addr, remote_vaddr, remote_rkey, dst as u64, BLOCK_SIZE)
         .await
-        .expect("Chunk put on Node 1 should succeed");
+        .expect("chunk fetch should succeed over the socket data plane");
+    let _local: Box<[u8]> = unsafe { Box::from_raw(std::slice::from_raw_parts_mut(dst, BLOCK_SIZE)) };
 
-    assert_eq!(chunk_meta.key, chunk_key);
-    assert_eq!(node1_lmcache.registered_chunk_count().await, 1);
-
-    // 2. Local retrieval on Node 1 from tier manager
-    let retrieved_payload = node1_lmcache
-        .get_chunk(&chunk_key)
+    // The fetched payload must be recorded locally under the chunk key.
+    let got = connector
+        .get_chunk(&key)
         .await
-        .expect("Local chunk get should succeed");
-    assert_eq!(retrieved_payload, payload);
+        .expect("fetched chunk should be recorded under its key");
+    assert_eq!(got.len(), BLOCK_SIZE);
+    assert!(got.iter().all(|&b| b == PATTERN));
 
-    // 3. Node 2 pulls remote chunk directly over RDMA from Node 1's registered memory
-    let peer_addr: SocketAddr = "127.0.0.1:63001".parse().unwrap();
-    let node2_vaddr = 0x7fff_6000_0000u64;
+    // Deregistration and close must be real and clean.
+    connector
+        .deregister_memory_region(remote_rkey)
+        .expect("deregister by rkey");
+    connector.close().expect("close");
+}
 
-    let remote_fetch_res = node2_lmcache
-        .fetch_remote_chunk(
-            chunk_key,
-            peer_addr,
-            chunk_meta.vaddr,
-            chunk_meta.rkey,
-            node2_vaddr,
-            chunk_meta.size_bytes,
-        )
+#[tokio::test]
+async fn test_remote_access_with_unknown_rkey_is_rejected() {
+    let config = load_config();
+    let (_server, server_addr, remote_vaddr, _remote_rkey) = start_server().await;
+
+    let connector =
+        VirthubVllmConnector::new(config).expect("vLLM connector initialization failed");
+
+    let dst: *mut u8 = Box::into_raw(vec![0u8; 4096].into_boxed_slice()) as *mut u8;
+    let result = connector
+        .swap_in_remote_block(server_addr, remote_vaddr, 9999, dst as u64, 4096)
         .await;
+    let _local: Box<[u8]> = unsafe { Box::from_raw(std::slice::from_raw_parts_mut(dst, BLOCK_SIZE)) };
 
-    assert!(remote_fetch_res.is_ok(), "Remote LMCache chunk fetch should succeed");
-
-    // 4. Clean up Node 1 chunk
-    node1_lmcache
-        .remove_chunk(&chunk_key)
-        .await
-        .expect("Chunk removal should succeed");
-    assert_eq!(node1_lmcache.registered_chunk_count().await, 0);
+    assert!(
+        result.is_err(),
+        "accesses with an unknown rkey must be rejected by the data plane"
+    );
+    connector.close().expect("close");
 }

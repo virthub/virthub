@@ -143,24 +143,6 @@ def _config_dict_to_path(config: Dict[str, Any]) -> str:
     return path
 
 
-class _ConnectorCache:
-    """Cache for VirthubLmCacheConnector instances keyed by config."""
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._cache: Dict[Tuple, Any] = {}
-
-    def get_or_create(self, config: Dict[str, Any]) -> Any:
-        key = frozenset(config.items())
-        with self._lock:
-            if key not in self._cache:
-                instance = VirthubLmCacheConnector.__new__(VirthubLmCacheConnector)
-                instance._initialize(config)
-                self._cache[key] = instance
-            return self._cache[key]
-
-_connector_cache = _ConnectorCache()
-
-
 class VirthubLmCacheConnector:
     """
     LMCache connector for Virthub.
@@ -230,8 +212,17 @@ class VirthubLmCacheConnector:
         if _RUST_AVAILABLE:
             # Native client is synchronous; call it directly (no await).
             native_key = _RustKvBlockKey(key.namespace_id, key.block_id)
-            tier_str = "Dram" if tier == "Dram" else ("Ssd" if tier == "Ssd" else "Vram")
-            meta_obj = self._client.put_chunk(native_key, tier_str, gpu_device_id, payload, vaddr, length)
+            # Map the tier to the native enum (previously a string was passed
+            # to the PyO3 enum parameter, raising TypeError, and the string
+            # comparison `tier == "Dram"` was always False).
+            if isinstance(tier, str):
+                try:
+                    native_tier = _RustStorageTier[tier]
+                except KeyError:
+                    native_tier = _RustStorageTier.Dram
+            else:
+                native_tier = tier
+            meta_obj = self._client.put_chunk(native_key, native_tier, gpu_device_id, payload, vaddr, length)
             meta = {
                 "key": key,
                 "tier": tier,
@@ -274,10 +265,8 @@ class VirthubLmCacheConnector:
     ) -> None:
         """Fetch a remote chunk from a peer node via RDMA."""
         if _RUST_AVAILABLE:
-            # Native method is not implemented yet; ignore.
-            pass
-        else:
-            await self._client.fetch_remote_chunk(
+            # Real call into the native connector (previously a silent no-op).
+            self._client.fetch_remote_chunk(
                 key=key,
                 peer_addr=peer_addr,
                 remote_vaddr=remote_vaddr,
@@ -285,6 +274,15 @@ class VirthubLmCacheConnector:
                 local_vaddr=local_vaddr,
                 size_bytes=size_bytes,
             )
+            return
+        await self._client.fetch_remote_chunk(
+            key=key,
+            peer_addr=peer_addr,
+            remote_vaddr=remote_vaddr,
+            remote_rkey=remote_rkey,
+            local_vaddr=local_vaddr,
+            size_bytes=size_bytes,
+        )
 
     def deregister_memory_region(self, rkey: int):
         if _RUST_AVAILABLE:

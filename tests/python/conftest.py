@@ -14,6 +14,14 @@
 #
 # All fixtures are automatically discovered by pytest.
 
+import sys
+
+# Force the in-memory stub clients: importing a module whose sys.modules
+# entry is None raises ImportError, so the virthub package falls back to its
+# stubs even when the native `_virthub` extension is built (previously the
+# unit tests would fail instead of skip in that case).
+sys.modules.setdefault("_virthub", None)
+
 import warnings
 import pytest
 import tempfile

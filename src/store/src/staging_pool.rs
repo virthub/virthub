@@ -96,7 +96,13 @@ impl StagingMemoryPool {
             });
         }
 
-        let total_bytes = num_slots * slot_page_size;
+        // Guard against usize overflow in the pool size computation.
+        let total_bytes = num_slots.checked_mul(slot_page_size).ok_or(
+            StagingPoolError::InvalidSlotIndex {
+                slot_idx: 0,
+                max_slots: 0,
+            },
+        )?;
 
         let raw_ptr = unsafe {
             mmap(
@@ -174,8 +180,9 @@ impl StagingMemoryPool {
             self.active_popped_count.fetch_sub(1, Ordering::AcqRel);
             Ok(())
         } else {
-            // Queue full – shouldn't happen.
-            Ok(())
+            // Queue full: a slot is being recycled twice. Previously this was
+            // silently accepted (masking double-push bugs); fail loudly now.
+            Err(StagingPoolError::PoolExhausted(self.num_slots))
         }
     }
 
@@ -311,5 +318,22 @@ mod tests {
         let _ = pool.pop_slot();
         assert!(pool.has_capacity(3));
         assert!(!pool.has_capacity(4));
+    }
+
+    #[test]
+    fn test_double_push_slot_is_rejected() {
+        let pool = StagingMemoryPool::new(2, PAGE_SIZE_4K, 0).unwrap();
+        let slot = pool.pop_slot().unwrap();
+        pool.push_slot(slot.slot_idx).unwrap();
+        // Pushing the same slot again must fail loudly (previously silent Ok).
+        let err = pool.push_slot(slot.slot_idx);
+        assert!(matches!(err, Err(StagingPoolError::PoolExhausted(_))));
+    }
+
+    #[test]
+    fn test_pool_size_overflow_is_rejected() {
+        // num_slots * slot_page_size overflows usize on 64-bit.
+        let err = StagingMemoryPool::new(usize::MAX, PAGE_SIZE_4K, 0);
+        assert!(matches!(err, Err(StagingPoolError::InvalidSlotIndex { .. })));
     }
 }

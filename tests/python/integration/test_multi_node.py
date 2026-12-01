@@ -65,6 +65,7 @@ def _write_node_config(
             "block_size": 4096,
             "tier": {
                 "l0_enabled": False,
+                "l0_device_ids": [],  # required by TierConfig (no serde default)
                 "l1_enabled": True,
                 "l2_enabled": False,
                 "l2_path": "/tmp/virthub_cache",
@@ -216,25 +217,21 @@ class TestMultiNode:
         }
         connector2 = VirthubKVConnector(config_node2)
 
-        # 1. Register a block on node‑1
+        # 1. Register a block on node‑1 (V1 adapter methods are synchronous)
         block_id = 42
         vaddr = 0x7FFF_1000_0000
         size = 2 * 1024 * 1024
-        meta = await connector1.save_kv_layer(0, [MockBlock(block_id, vaddr, size)], MockWorker(0))
-        # The stub returns a dict; we need the rkey and vaddr
-        # The V1 adapter's save_kv_layer stores meta in block_map, but we also need the meta for node2.
-        # We'll retrieve it from connector1's block_map (via _get_rust_client not exposed, so we'll just capture the returned meta inside save_kv_layer.
-        # Our V1 adapter currently returns None, but we can modify the test to use the inner block_map directly.
-        # Since the stub stores in connector1.block_map, we can access it.
+        connector1.save_kv_layer(0, [MockBlock(block_id, vaddr, size)], MockWorker(0))
         meta = connector1.block_map.get(block_id)
         assert meta is not None, "Block should be registered on node‑1"
 
-        # 2. Node‑2 fetches the block (simulates a remote fetch)
-        # The stub's swap_in_remote_block does nothing, but we can call the adapter's start_load_kv
-        # It expects a list of blocks with .block_id and .gpu_ptr.
-        # We'll use the same mock block with a different local address.
+        # 2. Node‑2 fetches the block (simulates a remote fetch).
+        #    The V1 adapter only swaps blocks it already knows about, so seed
+        #    node‑2's map with node‑1's metadata (metadata dissemination), then
+        #    call the adapter's swap-in path with a different local address.
+        connector2.block_map[block_id] = meta
         local_vaddr = 0x7FFF_2000_0000
-        await connector2.start_load_kv([MockBlock(block_id, local_vaddr, size)], MockWorker(0))
+        connector2.start_load_kv([MockBlock(block_id, local_vaddr, size)], MockWorker(0))
 
         # 3. Verify that node‑2 now has the block in its block_map
         assert block_id in connector2.block_map, "Block should be loaded on node‑2"

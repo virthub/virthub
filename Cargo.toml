@@ -1,15 +1,51 @@
 # virthub/Cargo.toml
 
+# Root package: exists so the integration tests in `tests/` are compiled and
+# run by `cargo test`. All functionality lives in the workspace member crates;
+# this lib is intentionally a stub.
+[package]
+name = "virthub"
+version = "0.1.0"
+edition = "2021"
+authors = ["Virthub Contributors"]
+license = "MIT"
+publish = false
+description = "Virthub integration tests package"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+virthub_config = { path = "src/config" }
+virthub-connector-vllm = { path = "src/connectors/vllm" }
+virthub-connector-sglang = { path = "src/connectors/sglang" }
+virthub-connector-lmcache = { path = "src/connectors/lmcache" }
+store = { path = "src/store" }
+master = { path = "src/master" }
+index = { path = "src/index" }
+precision = { path = "src/precision" }
+klnk-core = { path = "src/klnk/klnk-core" }
+klnk-net = { path = "src/klnk/klnk-net" }
+librmashim = { path = "src/klnk/librmashim" }
+
+[dev-dependencies]
+klnk-daemon = { path = "src/klnk/klnk-daemon" }
+bincode = "1.3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }
+futures = { workspace = true }
+
 [workspace]
 resolver = "2"
 
 members = [
+    "src/api",
     "src/config",
     "src/index",
     "src/master",
     "src/store",
     "src/klnk/klnk-core",
     "src/klnk/klnk-daemon",
+    "src/klnk/klnk-dsm-api",
     "src/klnk/klnk-ebpf",
     "src/klnk/klnk-net",
     "src/klnk/klnk-shim",

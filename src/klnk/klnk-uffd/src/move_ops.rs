@@ -153,13 +153,25 @@ pub fn uffd_move(
 
         // Fallback to UFFDIO_COPY if kernel does not support UFFDIO_MOVE
         if errno == libc::ENOSYS || errno == libc::EINVAL || errno == libc::ENOTTY {
-            return uffd_copy_fallback(uffd_fd, dst_vaddr, src_vaddr, len);
+            return uffd_copy(uffd_fd, dst_vaddr, src_vaddr, len);
         }
 
         return Err(UffdOpError::MoveFailed(errno));
     }
 
-    if move_data.move_bytes < 0 || (move_data.move_bytes as u64) != len {
+    if move_data.move_bytes < 0 {
+        return Err(UffdOpError::PartialMove {
+            expected: len,
+            actual: move_data.move_bytes,
+        });
+    }
+    if move_data.move_bytes == 0 {
+        // The kernel accepted UFFDIO_MOVE but moved nothing (the pending
+        // fault was not resolvable by MOVE). Fall back to UFFDIO_COPY so
+        // the fault still resolves; the source page is untouched.
+        return uffd_copy(uffd_fd, dst_vaddr, src_vaddr, len);
+    }
+    if (move_data.move_bytes as u64) != len {
         return Err(UffdOpError::PartialMove {
             expected: len,
             actual: move_data.move_bytes,
@@ -169,8 +181,12 @@ pub fn uffd_move(
     Ok(move_data.move_bytes as usize)
 }
 
-/// Fallback helper executing `UFFDIO_COPY` for older kernels (< 6.8).
-fn uffd_copy_fallback(
+/// Resolves a MISSING fault by copying page contents from a user-space
+/// source buffer into the faulting destination. This is the canonical
+/// missing-fault resolution: unlike UFFDIO_MOVE (whose kernel support for
+/// waking missing-fault waiters is inconsistent), COPY always completes
+/// the pending fault and leaves the source page untouched.
+pub(crate) fn uffd_copy(
     uffd_fd: RawFd,
     dst_vaddr: u64,
     src_vaddr: u64,

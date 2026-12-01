@@ -15,9 +15,10 @@ pub enum EvictionError {
 }
 
 /// Abstract trait for cache eviction strategies across Virthub storage tiers
+#[async_trait::async_trait]
 pub trait EvictionPolicy: Send + Sync {
-    fn record_access(&self, key: &KvBlockKey);
-    fn evict(&self) -> Result<KvBlockKey, EvictionError>;
+    async fn record_access(&self, key: &KvBlockKey);
+    async fn evict(&self) -> Result<KvBlockKey, EvictionError>;
 }
 
 /// 2Q (Two-Queue) Cache Eviction Policy for handling frequency and recency queues.
@@ -39,6 +40,8 @@ impl TwoQEvictionPolicy {
     }
 
     /// Update page access status; promotes keys between FIFO and LRU queues
+    /// (true 2Q: first access lands in the in-queue, a second access promotes
+    /// the key to the LRU queue).
     pub async fn touch(&self, key: &KvBlockKey) {
         // Lock LRU queue first
         let mut lru = self.lru_queue.lock();
@@ -49,11 +52,13 @@ impl TwoQEvictionPolicy {
         }
         drop(lru);
 
-        // Not in LRU, check in-queue
+        // Second access: promote from in-queue to LRU.
         let mut in_q = self.in_queue.lock();
         if let Some(pos) = in_q.iter().position(|k| k == key) {
             let k = in_q.remove(pos).unwrap();
-            in_q.push_back(k);
+            drop(in_q);
+            let mut lru = self.lru_queue.lock();
+            lru.push_back(k);
         } else {
             in_q.push_back(*key);
         }
@@ -100,6 +105,19 @@ impl Default for TwoQEvictionPolicy {
     }
 }
 
+/// The `EvictionPolicy` abstraction is implemented by `TwoQEvictionPolicy`
+/// (previously the trait was never implemented by anything).
+#[async_trait::async_trait]
+impl EvictionPolicy for TwoQEvictionPolicy {
+    async fn record_access(&self, key: &KvBlockKey) {
+        self.touch(key).await;
+    }
+
+    async fn evict(&self) -> Result<KvBlockKey, EvictionError> {
+        self.evict_next().await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +138,48 @@ mod tests {
         assert_eq!(evicted_second, key2);
 
         assert!(policy.evict_next().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_two_q_promotes_on_second_access() {
+        let policy = TwoQEvictionPolicy::new();
+        let key = KvBlockKey::new(1, 100);
+        let other = KvBlockKey::new(1, 200);
+
+        // First access: in-queue only.
+        policy.touch(&key).await;
+        // Second access: promote in-queue -> LRU.
+        policy.touch(&key).await;
+        policy.touch(&other).await; // other stays in-queue (one access)
+
+        // Eviction must prefer the LRU (frequent) queue first.
+        let evicted = policy.evict_next().await.expect("key in LRU");
+        assert_eq!(evicted, key, "second-access key must be promoted to the LRU queue");
+        let evicted2 = policy.evict_next().await.expect("key in in-queue");
+        assert_eq!(evicted2, other);
+    }
+
+    #[tokio::test]
+    async fn test_eviction_policy_trait_is_implemented() {
+        let policy: std::sync::Arc<dyn EvictionPolicy> = std::sync::Arc::new(TwoQEvictionPolicy::new());
+        let key = KvBlockKey::new(1, 42);
+        policy.record_access(&key).await;
+        let evicted = policy.evict().await.expect("trait evict must work");
+        assert_eq!(evicted, key);
+    }
+
+    #[tokio::test]
+    async fn test_remove_key_from_both_queues() {
+        let policy = TwoQEvictionPolicy::new();
+        let k1 = KvBlockKey::new(1, 1);
+        let k2 = KvBlockKey::new(1, 2);
+        policy.touch(&k1).await;
+        policy.touch(&k1).await; // promote k1 -> LRU
+        policy.touch(&k2).await; // k2 stays in the in-queue
+
+        assert!(policy.remove(&k1).await.is_ok(), "remove from LRU");
+        assert!(policy.remove(&k2).await.is_ok(), "remove from in-queue");
+        assert!(policy.remove(&k1).await.is_err(), "unknown key -> KeyNotFound");
+        assert!(policy.evict_next().await.is_err(), "both queues empty");
     }
 }

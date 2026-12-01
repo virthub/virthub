@@ -22,6 +22,7 @@
 
 pub mod ipc_client;
 pub mod staging;
+pub mod uffd_client;
 
 use once_cell::sync::Lazy;
 use std::sync::Mutex;

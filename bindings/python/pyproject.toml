@@ -29,6 +29,7 @@ dependencies = [
     "numpy>=1.24",
     "psutil>=5.9",
     "tomli>=2.0; python_version<'3.11'",
+    "toml>=0.10",
 ]
 
 # Optional dependency groups

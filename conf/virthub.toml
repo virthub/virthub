@@ -21,6 +21,9 @@ staging_num_pages = 16
 huge_page_size = 2097152
 
 [store]
+# Block size in bytes; must align with huge page size
+block_size = 2097152
+
 # Tiered storage settings
 [store.tier]
 # L0: GPU VRAM (requires GPUDirect RDMA support)
@@ -28,9 +31,9 @@ l0_enabled = false
 l0_device_ids = [0, 1]          # GPU device IDs if enabled
 # L1: Host DRAM (enabled by default)
 l1_enabled = true
-# Maximum L1 capacity in blocks (0 = unlimited) - NOTE: currently ignored by parser
+# Maximum L1 capacity in blocks (0 = unlimited)
 l1_max_blocks = 8192
-# High / low watermarks for proactive eviction - ignored by parser
+# High / low watermarks for proactive eviction
 l1_high_watermark = 0.85
 l1_low_watermark = 0.70
 # L2: NVMe SSD
@@ -38,9 +41,6 @@ l2_enabled = false
 l2_path = "/mnt/nvme/virthub_cache"
 l2_max_size_gb = 100
 l2_max_iops = 10000
-
-# Block size in bytes; must align with huge page size
-block_size = 2097152
 
 [master]
 # Raft consensus settings

@@ -8,7 +8,7 @@
 //! with the control plane to update coherence states, fetches remote pages
 //! via RDMA, and handles invalidations.
 
-use crate::move_ops::{uffd_move, uffd_zeropage, UffdOpError};
+use crate::move_ops::{uffd_copy, uffd_zeropage, UffdOpError};
 use dashmap::DashMap;
 use klnk_core::control_plane::{ControlPlaneError, ControlPlaneManager};
 use klnk_core::domain::{GlobalRegionId, MemoryRegionDescriptor, NodeId, PageCoherenceState};
@@ -104,6 +104,21 @@ impl UffdHandler {
             .map_err(UffdHandlerError::CreateFailed)?;
 
         info!("Userfaultfd created with fd {}", uffd.as_fd().as_raw_fd());
+
+        // Register the pre-touched staging pool with the userfaultfd so
+        // UFFDIO_MOVE can use its slots as page sources (previously the pool
+        // was never registered, so every move attempt failed with ENOENT and
+        // fault resolution fell through to the error path).
+        uffd.register(
+            staging_pool.base_address() as *mut _,
+            staging_pool.total_size(),
+        )
+        .map_err(UffdHandlerError::RegisterFailed)?;
+        info!(
+            "Staging pool (0x{:x}, {}) registered with UFFD for MOVE sources",
+            staging_pool.base_address(),
+            staging_pool.total_size()
+        );
         Ok(Self {
             uffd: Arc::new(uffd),
             control_plane,
@@ -283,16 +298,19 @@ impl UffdHandler {
         // Check prefetch cache first – atomic removal.
         if let Some(prefetched) = prefetched_pages.as_ref() {
             if let Some((_, slot)) = prefetched.remove(&vaddr) {
-                let moved = uffd_move(
+                let copied = uffd_copy(
                     uffd.as_fd().as_raw_fd(),
                     vaddr,
                     slot.vaddr,
                     slot.size as u64,
                 )
-                .map_err(UffdHandlerError::FaultResolutionFailed)?;
-                debug!("Moved prefetched slot {} ({} bytes) to 0x{:x}", slot.slot_idx, moved, vaddr);
-                stats.move_operations.fetch_add(1, Ordering::Relaxed);
-                // Optional: record hit in prefetch metrics (if accessible).
+                .map_err(|e| {
+                    let _ = staging_pool.push_slot(slot.slot_idx);
+                    UffdHandlerError::FaultResolutionFailed(e)
+                })?;
+                let _ = staging_pool.push_slot(slot.slot_idx);
+                debug!("Copied prefetched slot {} ({} bytes) to 0x{:x}", slot.slot_idx, copied, vaddr);
+                stats.copy_operations.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
         }
@@ -313,8 +331,8 @@ impl UffdHandler {
             .rdma_read(remote_info.socket_addr, remote_vaddr, remote_rkey, slot.vaddr, len)
             .await?;
 
-        stats.move_operations.fetch_add(1, Ordering::Relaxed);
-        let moved = uffd_move(
+        stats.copy_operations.fetch_add(1, Ordering::Relaxed);
+        let copied = uffd_copy(
             uffd.as_fd().as_raw_fd(),
             vaddr,
             slot.vaddr,
@@ -324,8 +342,9 @@ impl UffdHandler {
             let _ = staging_pool.push_slot(slot.slot_idx);
             UffdHandlerError::FaultResolutionFailed(e)
         })?;
+        let _ = staging_pool.push_slot(slot.slot_idx);
 
-        debug!("Moved {} bytes from staging slot {} to 0x{:x}", moved, slot.slot_idx, vaddr);
+        debug!("Copied {} bytes from staging slot {} to 0x{:x}", copied, slot.slot_idx, vaddr);
         Ok(())
     }
 
@@ -341,8 +360,8 @@ impl UffdHandler {
             .map_err(|e| UffdHandlerError::StagingPoolError(e.to_string()))?;
 
         let len = slot.size as u64;
-        stats.move_operations.fetch_add(1, Ordering::Relaxed);
-        let moved = uffd_move(
+        stats.copy_operations.fetch_add(1, Ordering::Relaxed);
+        let copied = uffd_copy(
             uffd.as_fd().as_raw_fd(),
             vaddr,
             slot.vaddr,
@@ -352,8 +371,10 @@ impl UffdHandler {
             let _ = staging_pool.push_slot(slot.slot_idx);
             UffdHandlerError::FaultResolutionFailed(e)
         })?;
+        // COPY leaves the source page in the pool; return the slot.
+        let _ = staging_pool.push_slot(slot.slot_idx);
 
-        debug!("Moved {} bytes from staging slot {} to 0x{:x}", moved, slot.slot_idx, vaddr);
+        debug!("Copied {} bytes from staging slot {} to 0x{:x}", copied, slot.slot_idx, vaddr);
 
         control_plane.update_page_state(vaddr, PageCoherenceState::SharedRead, control_plane.local_node_id());
         control_plane.add_reader(vaddr, control_plane.local_node_id());

@@ -16,7 +16,7 @@ use klnk_core::domain::{DistributedPageEntry, NodeId, PageCoherenceState};
 use librmashim::{RmaTransportEngine, RegisteredRegion};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
@@ -31,9 +31,13 @@ pub enum RdmaMetadataError {
     SerializationFailed(#[from] bincode::Error),
 
     #[error("Push to peer {0} failed: {1}")]
-    #[allow(dead_code)]
     PushFailed(NodeId, String),
 }
+
+/// Fixed capacity of the pinned metadata buffer (length header + payload).
+/// The buffer is allocated once and registered once; refreshes write into the
+/// same allocation so the advertised vaddr/rkey never dangle.
+pub const METADATA_BUFFER_CAP: usize = 1 << 20; // 1 MiB
 
 /// A compact, serializable snapshot of the entire page state table.
 /// Each entry corresponds to a **coherence unit** which can be any size
@@ -48,14 +52,15 @@ pub struct MetadataSnapshot {
 ///
 /// The `page_size` field specifies the exact size of this unit (not necessarily
 /// a fixed 2 MB).  This allows variable‑sized coherence domains as described in
-/// the KLNK paper.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// the KLNK paper.  Replica holders are carried as full node IDs (previously
+/// only a count was published, making targeted invalidation impossible).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SerializedPageEntry {
     pub page_vaddr: u64,
     pub page_size: u32,
     pub coherence_state: u8,
     pub primary_owner: u64,
-    pub replica_holders_count: u32,
+    pub replica_holders: Vec<u64>,
     /// Optional version of the block (incremented on writes).
     pub version: u64,
 }
@@ -72,7 +77,7 @@ impl From<&DistributedPageEntry> for SerializedPageEntry {
                 PageCoherenceState::InFlight => 3,
             },
             primary_owner: entry.primary_owner.0,
-            replica_holders_count: entry.replica_holders.len() as u32,
+            replica_holders: entry.replica_holders.iter().map(|n| n.0).collect(),
             version: entry.version,
         }
     }
@@ -89,6 +94,8 @@ pub struct RdmaMetadataPublisher {
     invalidation_region: Option<RegisteredRegion>,
     /// Current version of the metadata (incremented on each refresh).
     version: AtomicU64,
+    /// Bytes actually used in the pinned buffer (length header + payload).
+    used_len: AtomicUsize,
     /// Serialized metadata buffer (pinned memory for RDMA).
     buffer: Arc<RwLock<Vec<u8>>>,
     /// Invalidation buffer (ring buffer).
@@ -107,18 +114,19 @@ impl RdmaMetadataPublisher {
             metadata_region: None,
             invalidation_region: None,
             version: AtomicU64::new(0),
-            buffer: Arc::new(RwLock::new(Vec::new())),
+            used_len: AtomicUsize::new(8),
+            // Pinned, fixed-capacity buffer: allocated once, registered once.
+            // Layout: [u64 LE payload_len][bincode payload].
+            buffer: Arc::new(RwLock::new(vec![0u8; METADATA_BUFFER_CAP])),
             invalidation_buffer: Arc::new(InvalidationBuffer::new()),
         }
     }
 
     /// Registers the metadata snapshot with the RDMA transport.
-    /// The buffer is placed in a memory region that remote peers can read.
+    /// The fixed-capacity buffer is registered once; later refreshes write into
+    /// the same allocation, so the advertised vaddr/rkey never dangle.
     pub fn register_metadata(&mut self) -> Result<(), RdmaMetadataError> {
-        let snapshot = self.build_snapshot();
-        let serialized = bincode::serialize(&snapshot)?;
-        let mut buf = self.buffer.write().unwrap();
-        *buf = serialized;
+        let buf = self.buffer.read().unwrap();
         let vaddr = buf.as_ptr() as u64;
         let len = buf.len();
 
@@ -126,8 +134,11 @@ impl RdmaMetadataPublisher {
             .rma_engine
             .register_memory_region(vaddr, len, None)
             .map_err(|e| RdmaMetadataError::RegistrationFailed(e.to_string()))?;
+        drop(buf);
 
         self.metadata_region = Some(region);
+        // Serialize the initial snapshot into the pinned buffer.
+        self.refresh_metadata()?;
         info!(
             "Metadata region registered: vaddr=0x{:x}, rkey={}, len={}",
             region.vaddr, region.rkey, region.length
@@ -188,13 +199,48 @@ impl RdmaMetadataPublisher {
         self.invalidation_buffer.clone()
     }
 
-    /// Refreshes the local metadata buffer (serialises the latest snapshot)
-    /// and updates the version.
+    /// Returns the current serialized metadata snapshot bytes
+    /// (length header + bincode payload).
+    pub fn snapshot_bytes(&self) -> Vec<u8> {
+        let buf = self.buffer.read().unwrap();
+        let used = self.used_len.load(Ordering::Relaxed);
+        buf[..used.min(buf.len())].to_vec()
+    }
+
+    /// Returns the current bincode-serialized `MetadataSnapshot` payload
+    /// (without the length header), for the control-plane metadata query.
+    pub fn snapshot_payload_bytes(&self) -> Vec<u8> {
+        let buf = self.buffer.read().unwrap();
+        let used = self.used_len.load(Ordering::Relaxed);
+        if used >= 8 {
+            buf[8..used].to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Refreshes the local metadata buffer (serialises the latest snapshot
+    /// into the pinned allocation) and updates the version.
+    ///
+    /// Buffer layout: `[u64 LE payload_len][bincode payload]`. The allocation
+    /// itself is never replaced, so the registered vaddr/rkey stay valid.
     pub fn refresh_metadata(&self) -> Result<(), RdmaMetadataError> {
         let snapshot = self.build_snapshot();
         let serialized = bincode::serialize(&snapshot)?;
+        let payload_len = serialized.len();
+        if payload_len + 8 > METADATA_BUFFER_CAP {
+            return Err(RdmaMetadataError::SerializationFailed(Box::new(
+                bincode::ErrorKind::Custom(format!(
+                    "metadata snapshot ({} bytes) exceeds pinned buffer capacity ({} bytes)",
+                    payload_len, METADATA_BUFFER_CAP
+                )),
+            )));
+        }
         let mut buf = self.buffer.write().unwrap();
-        *buf = serialized;
+        buf[..8].copy_from_slice(&(payload_len as u64).to_le_bytes());
+        buf[8..8 + payload_len].copy_from_slice(&serialized);
+        drop(buf);
+        self.used_len.store(8 + payload_len, Ordering::Relaxed);
         self.version.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -213,7 +259,8 @@ impl RdmaMetadataPublisher {
 
         let (local_vaddr, len) = {
             let buf = self.buffer.read().unwrap();
-            (buf.as_ptr() as u64, buf.len())
+            let used = self.used_len.load(Ordering::Relaxed);
+            (buf.as_ptr() as u64, used)
         };
 
         let remote_nodes: Vec<(NodeId, SocketAddr)> = self
@@ -257,30 +304,45 @@ impl RdmaMetadataPublisher {
                 error!("Failed to push metadata to node {:?}: {}", node_id, e);
                 continue;
             }
-
-            if let Some(inval_info) = self.control_plane.get_remote_node(node_id) {
-                if inval_info.invalidation_vaddr != 0 {
-                    let immediate_data = self.metadata_version() as u32;
-                    if let Err(e) = self
-                        .rma_engine
-                        .rdma_write_immediate(
-                            peer_addr,
-                            inval_info.invalidation_vaddr,
-                            inval_info.invalidation_rkey,
-                            0,
-                            0,
-                            immediate_data,
-                        )
-                        .await
-                    {
-                        debug!(
-                            "Failed to send metadata notification to node {:?}: {}",
-                            node_id, e
-                        );
-                    }
-                }
-            }
+            debug!(
+                "Pushed metadata snapshot (version {}, {} bytes) to node {:?}",
+                self.metadata_version(),
+                len,
+                node_id
+            );
         }
+    }
+
+    /// Sends an invalidation (vaddr, new version, page size) to a replica
+    /// holder over the data plane: the entry lands in the holder's ring and
+    /// the tail is CAS-advanced to publish it.
+    pub async fn send_invalidation(
+        &self,
+        holder: NodeId,
+        vaddr: u64,
+        new_version: u64,
+        page_size: u64,
+    ) -> Result<(), RdmaMetadataError> {
+        let info = self.control_plane.get_remote_node(holder).ok_or_else(|| {
+            RdmaMetadataError::PushFailed(holder, "no remote node info".to_string())
+        })?;
+        if info.invalidation_vaddr == 0 || info.invalidation_len == 0 {
+            return Err(RdmaMetadataError::PushFailed(
+                holder,
+                "holder has no invalidation buffer".to_string(),
+            ));
+        }
+        self.rma_engine
+            .append_invalidation(
+                info.socket_addr,
+                info.invalidation_vaddr,
+                info.invalidation_rkey,
+                vaddr,
+                new_version,
+                page_size,
+            )
+            .await
+            .map_err(|e| RdmaMetadataError::PushFailed(holder, e.to_string()))
     }
 }
 
@@ -329,7 +391,9 @@ mod tests {
         let pub_inst = publisher.unwrap();
         assert!(pub_inst.get_metadata_region().is_some());
         assert!(pub_inst.get_invalidation_region().is_some());
-        assert_eq!(pub_inst.metadata_version(), 0);
+        // register_metadata() serializes the initial snapshot into the pinned
+        // buffer, which advances the version once.
+        assert_eq!(pub_inst.metadata_version(), 1);
     }
 
     #[test]
@@ -340,7 +404,7 @@ mod tests {
                 page_size: 4096,
                 coherence_state: 1,
                 primary_owner: 1,
-                replica_holders_count: 0,
+                replica_holders: vec![],
                 version: 0,
             },
             SerializedPageEntry {
@@ -348,7 +412,7 @@ mod tests {
                 page_size: 2 * 1024 * 1024,
                 coherence_state: 2,
                 primary_owner: 2,
-                replica_holders_count: 1,
+                replica_holders: vec![2],
                 version: 1,
             },
         ];

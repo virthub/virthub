@@ -97,25 +97,6 @@ def _config_dict_to_path(config: Dict[str, Any]) -> str:
     return path
 
 
-class _ConnectorCache:
-    """Cache for VirthubSglangConnector instances keyed by config."""
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._cache: Dict[Tuple, Any] = {}
-
-    def get_or_create(self, config: Dict[str, Any]) -> Any:
-        key = frozenset(config.items())
-        with self._lock:
-            if key not in self._cache:
-                # Create instance without calling __init__ (to avoid client recreation)
-                instance = VirthubSglangConnector.__new__(VirthubSglangConnector)
-                instance._initialize(config)
-                self._cache[key] = instance
-            return self._cache[key]
-
-_connector_cache = _ConnectorCache()
-
-
 class VirthubSglangConnector:
     """
     SGLang connector for Virthub.

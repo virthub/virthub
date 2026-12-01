@@ -55,7 +55,7 @@ struct HashIndexBucket {
     key: KvBlockKey,
     value: IndexSlotValue,
     occupied: bool,
-    probe_distance: u16,
+    probe_distance: u32,
 }
 
 impl HashIndexBucket {
@@ -143,7 +143,7 @@ impl ConcurrentHashIndex {
 
         let mut curr_key = key;
         let mut curr_val = value;
-        let mut curr_dist = 0u16;
+        let mut curr_dist = 0u32;
 
         let start_idx = Self::hash_key(&curr_key) & self.mask;
         let mut idx = start_idx;
@@ -177,7 +177,7 @@ impl ConcurrentHashIndex {
             curr_dist += 1;
 
             // Safety: prevent infinite loop if the table is full.
-            if curr_dist > self.capacity as u16 {
+            if curr_dist > self.capacity as u32 {
                 return Err(HashIndexError::CapacityExceeded(self.capacity));
             }
         }
@@ -190,7 +190,7 @@ impl ConcurrentHashIndex {
 
         let start_idx = Self::hash_key(key) & self.mask;
         let mut idx = start_idx;
-        let mut dist = 0u16;
+        let mut dist = 0u32;
 
         loop {
             let bucket = &buckets[idx];
@@ -206,7 +206,7 @@ impl ConcurrentHashIndex {
             idx = (idx + 1) & self.mask;
             dist += 1;
 
-            if dist > self.capacity as u16 {
+            if dist > self.capacity as u32 {
                 return Err(HashIndexError::KeyNotFound(*key));
             }
         }
@@ -219,7 +219,7 @@ impl ConcurrentHashIndex {
 
         let start_idx = Self::hash_key(key) & self.mask;
         let mut idx = start_idx;
-        let mut dist = 0u16;
+        let mut dist = 0u32;
 
         loop {
             let bucket = &mut buckets[idx];

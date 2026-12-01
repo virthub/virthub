@@ -38,8 +38,6 @@ pub enum LmCacheConnectorError {
     #[error("RMA engine failure: {0}")]
     RmaEngineFailed(#[from] RmaEngineError),
 
-    #[error("Transport communication failed: {0}")]
-    TransportFailed(String),
 
     #[error("Chunk {0} not found in local registry")]
     ChunkNotFound(KvBlockKey),
@@ -91,7 +89,11 @@ impl VirthubLmCacheConnector {
             )))?;
 
         let verbs_config = RdmaEndpointConfig {
-            device_name: Some(config.transport.rdma.device_name.clone()),
+            device_name: if config.transport.rdma.device_name.is_empty() {
+                None
+            } else {
+                Some(config.transport.rdma.device_name.clone())
+            },
             enable_gdr: config.transport.rdma.enable_gdr,
             rq_prepost_count: config.transport.rdma.rq_prepost_count as u32,
             control_immediate: config.transport.rdma.control_immediate,
@@ -212,6 +214,48 @@ impl VirthubLmCacheConnector {
         Ok(())
     }
 
+    /// Deregisters a single chunk's memory region by rkey.
+    pub fn deregister_memory_region(&self, rkey: u32) -> Result<(), LmCacheConnectorError> {
+        let key = {
+            let map = self.registered_chunks.read().unwrap();
+            map.iter()
+                .find(|(_, r)| r.rkey == rkey)
+                .map(|(k, _)| k.clone())
+        };
+        if let Some(k) = key {
+            let mut map = self.registered_chunks.write().unwrap();
+            if map.remove(&k).is_some() {
+                self.rma_engine.deregister_memory_region(rkey)?;
+            }
+            self.local_store.write().unwrap().remove(&k);
+            self.chunk_policies.remove(&k);
+            self.chunk_sidecars.remove(&k);
+        }
+        Ok(())
+    }
+
+    /// Closes the connector: deregisters all chunk regions and clears state.
+    pub fn close(&self) -> Result<(), LmCacheConnectorError> {
+        let keys: Vec<KvBlockKey> =
+            self.registered_chunks.read().unwrap().keys().cloned().collect();
+        for k in keys {
+            let rkey = self
+                .registered_chunks
+                .read()
+                .unwrap()
+                .get(&k)
+                .map(|r| r.rkey);
+            if let Some(rkey) = rkey {
+                let _ = self.rma_engine.deregister_memory_region(rkey);
+            }
+        }
+        self.registered_chunks.write().unwrap().clear();
+        self.local_store.write().unwrap().clear();
+        self.chunk_policies.clear();
+        self.chunk_sidecars.clear();
+        Ok(())
+    }
+
     /// Fetch a remote chunk from a peer node via one‑sided RDMA.
     pub async fn fetch_remote_chunk(
         &self,
@@ -225,7 +269,17 @@ impl VirthubLmCacheConnector {
         self.rma_engine
             .rdma_read(peer_addr, remote_vaddr, remote_rkey, local_vaddr, size_bytes)
             .await?;
-        let _ = key;
+        // Record the fetched payload under `key` so `get_chunk` serves it
+        // (previously the key was discarded and the fetch was untrackable).
+        let mut payload = vec![0u8; size_bytes];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                local_vaddr as *const u8,
+                payload.as_mut_ptr(),
+                size_bytes,
+            );
+        }
+        self.local_store.write().unwrap().insert(key, payload);
         Ok(())
     }
 
@@ -339,16 +393,68 @@ mod tests {
         let config = VirthubConfig::default();
         let connector = VirthubLmCacheConnector::new(config).unwrap();
 
-        let key = KvBlockKey::new(2, 200);
-        let peer: SocketAddr = "192.168.1.10:10000".parse().unwrap();
-        let remote_vaddr = 0x7fff_6000_0000;
-        let remote_rkey = 5678;
-        let local_vaddr = 0x7fff_7000_0000;
-        let size = 2048;
+        // Real data plane: spin up a loopback server with a registered buffer.
+        let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let server = librmashim::RmaTransportEngine::auto_detect(
+            librmashim::RdmaEndpointConfig {
+                bind_addr: Some(listen),
+                ..Default::default()
+            },
+            listen,
+        )
+        .expect("server engine");
+        let buf: *mut u8 =
+            Box::into_raw(vec![0xABu8; 2048].into_boxed_slice()) as *mut u8;
+        let region = server
+            .register_memory_region(buf as u64, 2048, None)
+            .expect("register");
+        let peer = loop {
+            if let Some(addr) = server.bound_addr() {
+                break addr;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
 
-        let result = connector
-            .fetch_remote_chunk(key, peer, remote_vaddr, remote_rkey, local_vaddr, size)
-            .await;
-        assert!(result.is_ok());
+        let key = KvBlockKey::new(2, 200);
+        let dst: *mut u8 = Box::into_raw(vec![0u8; 2048].into_boxed_slice()) as *mut u8;
+        connector
+            .fetch_remote_chunk(key, peer, region.vaddr, region.rkey, dst as u64, 2048)
+            .await
+            .expect("fetch over real transport");
+
+        let got = connector.get_chunk(&key).await.expect("chunk recorded");
+        assert!(got.iter().all(|&b| b == 0xAB), "payload must cross the wire");
+        connector.close().expect("close");
+    }
+
+    #[tokio::test]
+    async fn test_deregister_and_close_are_real() {
+        let config = VirthubConfig::default();
+        let connector = VirthubLmCacheConnector::new(config).expect("connector");
+
+        let k1 = KvBlockKey::new(1, 1);
+        let k2 = KvBlockKey::new(1, 2);
+        let m1 = connector
+            .put_chunk(k1, StorageTier::Dram, 0, vec![1u8; 64], 0x7fff_1000_0000, 64)
+            .await
+            .expect("put k1");
+        let m2 = connector
+            .put_chunk(k2, StorageTier::Dram, 0, vec![2u8; 64], 0x7fff_2000_0000, 64)
+            .await
+            .expect("put k2");
+        assert_eq!(connector.registered_chunk_count().await, 2);
+
+        // Deregister by rkey: chunk gone, store entry removed.
+        connector
+            .deregister_memory_region(m1.rkey)
+            .expect("deregister by rkey");
+        assert_eq!(connector.registered_chunk_count().await, 1);
+        assert!(connector.get_chunk(&k1).await.is_err());
+
+        // Close clears everything.
+        connector.close().expect("close");
+        assert_eq!(connector.registered_chunk_count().await, 0);
+        assert!(connector.get_chunk(&k2).await.is_err());
+        let _ = m2;
     }
 }

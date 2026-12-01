@@ -14,6 +14,7 @@ Main classes:
 """
 
 from .vllm import (
+    KVBlockTransferInfo,
     VirthubKVConnector,
     VirthubKVConnectorV1,
     VirthubKVConnectorV2,
@@ -26,6 +27,7 @@ from .lmcache import (
 )
 
 __all__ = [
+    "KVBlockTransferInfo",
     "VirthubKVConnector",
     "VirthubKVConnectorV1",
     "VirthubKVConnectorV2",

@@ -16,17 +16,19 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 mod mr_registry;
 mod rdma_provider;
 mod rq_refill;
 mod socket_provider;
+pub mod socket_server;
 
 pub use mr_registry::{MemoryRegion, MemoryRegionError, MemoryRegionRegistry};
 pub use rdma_provider::{CompletionQueue, ProtectionDomain, QpState, QueuePair, RdmaProvider};
 pub use rq_refill::{ReceiveBufferSlot, RqConfig, RqRefillManager};
 pub use socket_provider::{SocketProviderError, SocketTransportFallback};
+pub use socket_server::{PeerIntro, SocketRequest, SocketResponse, STATUS_ERR, STATUS_OK};
 
 #[derive(Debug, Error)]
 pub enum RmaError {
@@ -107,7 +109,6 @@ pub struct Completion {
     pub immediate_data: Option<u32>,
 }
 
-#[derive(Debug)]
 pub struct RmaTransportEngine {
     #[allow(dead_code)]
     config: RdmaEndpointConfig,
@@ -120,6 +121,13 @@ pub struct RmaTransportEngine {
     registered_regions: parking_lot::RwLock<HashMap<u32, RegisteredRegion>>,
     completed_ops: AtomicU64,
     rdma_provider: Option<Arc<RdmaProvider>>,
+    /// Serializes remote CAS operations (single mutex: adequate for the
+    /// socket data plane where CAS is a read-modify-write over TCP).
+    cas_lock: parking_lot::Mutex<()>,
+    /// Callback invoked when a peer introduces itself over the data plane.
+    peer_intro_cb: parking_lot::RwLock<Option<Arc<dyn Fn(PeerIntro) + Send + Sync>>>,
+    /// Actual bound data-plane address (set after the listener binds).
+    bound_addr: parking_lot::RwLock<Option<SocketAddr>>,
 }
 
 impl RmaTransportEngine {
@@ -150,7 +158,7 @@ impl RmaTransportEngine {
             warn!("Could not enable RDMA optimizations: {}", e);
         }
 
-        Ok(Arc::new(Self {
+        let engine = Arc::new(Self {
             config,
             listen_addr,
             active_device,
@@ -159,7 +167,28 @@ impl RmaTransportEngine {
             registered_regions: parking_lot::RwLock::new(HashMap::new()),
             completed_ops: AtomicU64::new(0),
             rdma_provider: Some(Arc::new(rdma_provider)),
-        }))
+            cas_lock: parking_lot::Mutex::new(()),
+            peer_intro_cb: parking_lot::RwLock::new(None),
+            bound_addr: parking_lot::RwLock::new(None),
+        });
+
+        // In software mode, start the real TCP data-plane server when a bind
+        // address is configured (the daemon sets this; client-only connectors
+        // leave it unset and act purely as requestors).
+        if !is_hw && engine.config.bind_addr.is_some() {
+            let engine_clone = engine.clone();
+            tokio::spawn(async move {
+                match socket_server::bind_server(engine_clone.clone()).await {
+                    Ok(addr) => {
+                        engine_clone.set_bound_addr(addr);
+                        info!("Socket data plane listening on {}", addr);
+                    }
+                    Err(e) => warn!("Failed to bind socket data plane: {}", e),
+                }
+            });
+        }
+
+        Ok(engine)
     }
 
     fn detect_verbs_hardware() -> Option<String> {
@@ -179,6 +208,61 @@ impl RmaTransportEngine {
         self.hardware_accelerated
     }
 
+    /// Returns the configured data-plane bind address, if any.
+    pub fn bind_addr(&self) -> Option<SocketAddr> {
+        self.config.bind_addr
+    }
+
+    /// Returns the listen address the engine was constructed with.
+    pub fn listen_addr(&self) -> SocketAddr {
+        self.listen_addr
+    }
+
+    /// Records the actual bound data-plane address (after the listener binds).
+    pub fn set_bound_addr(&self, addr: SocketAddr) {
+        *self.bound_addr.write() = Some(addr);
+    }
+
+    /// Returns the actual bound data-plane address, if the listener is up.
+    pub fn bound_addr(&self) -> Option<SocketAddr> {
+        *self.bound_addr.read()
+    }
+
+    /// Installs the callback invoked when a peer introduces itself over the
+    /// socket data plane (used by the daemon to register remote nodes).
+    pub fn set_peer_intro_callback<F>(&self, cb: F)
+    where
+        F: Fn(PeerIntro) + Send + Sync + 'static,
+    {
+        *self.peer_intro_cb.write() = Some(Arc::new(cb));
+    }
+
+    /// Introduces this process to a peer: sends our metadata/invalidation
+    /// buffer descriptors so the peer can register us as a remote node.
+    pub async fn introduce_peer(
+        &self,
+        peer_addr: SocketAddr,
+        intro: PeerIntro,
+    ) -> Result<(), RmaError> {
+        use socket_server::{recv_typed, send_typed, SocketRequest, SocketResponse};
+        let mut stream = tokio::net::TcpStream::connect(peer_addr)
+            .await
+            .map_err(|e| RmaError::IoError(e))?;
+        send_typed(&mut stream, &SocketRequest::Intro { intro })
+            .await
+            .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
+        match recv_typed(&mut stream).await {
+            Ok(SocketResponse::Ack { status: 0, .. }) => Ok(()),
+            Ok(SocketResponse::Ack { status: _, message }) => Err(RmaError::IoError(
+                std::io::Error::other(format!("peer rejected introduction: {message}")),
+            )),
+            Ok(_) => Err(RmaError::IoError(std::io::Error::other(
+                "unexpected introduction response",
+            ))),
+            Err(e) => Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
+        }
+    }
+
     pub fn register_memory_region(
         &self,
         vaddr: u64,
@@ -189,41 +273,39 @@ impl RmaTransportEngine {
             return Err(RmaError::MemoryRegistrationFailed { vaddr, size: length });
         }
 
-        {
-            let map = self.registered_regions.read();
-            for region in map.values() {
-                if region.vaddr == vaddr && region.length == length && region.gpu_id == gpu_id {
-                    return Ok(*region);
-                }
+        // Duplicate detection and insertion are performed under the same write
+        // lock, closing the previous check-then-act race.
+        let mut map = self.registered_regions.write();
+        for region in map.values() {
+            if region.vaddr == vaddr && region.length == length && region.gpu_id == gpu_id {
+                return Ok(*region);
             }
         }
 
-        if let Some(ref provider) = self.rdma_provider {
+        let reg = if let Some(ref provider) = self.rdma_provider {
             let flags = if gpu_id.is_some() { 0x3 } else { 0x3 };
             let mr = provider
                 .register_region(vaddr, length, flags)
                 .map_err(|_e| RmaError::MemoryRegistrationFailed { vaddr, size: length })?;
-            let reg = RegisteredRegion {
+            RegisteredRegion {
                 lkey: mr.lkey,
                 rkey: mr.rkey,
                 vaddr: mr.vaddr,
                 length: mr.size,
                 gpu_id,
-            };
-            self.registered_regions.write().insert(reg.rkey, reg);
-            return Ok(reg);
-        }
-
-        let key = self.next_rkey.fetch_add(1, Ordering::SeqCst);
-        let region = RegisteredRegion {
-            lkey: key,
-            rkey: key,
-            vaddr,
-            length,
-            gpu_id,
+            }
+        } else {
+            let key = self.next_rkey.fetch_add(1, Ordering::SeqCst);
+            RegisteredRegion {
+                lkey: key,
+                rkey: key,
+                vaddr,
+                length,
+                gpu_id,
+            }
         };
-        self.registered_regions.write().insert(key, region);
-        Ok(region)
+        map.insert(reg.rkey, reg);
+        Ok(reg)
     }
 
     pub fn deregister_memory_region(&self, rkey: u32) -> Result<(), RmaError> {
@@ -244,14 +326,53 @@ impl RmaTransportEngine {
         local_vaddr: u64,
         len: usize,
     ) -> Result<(), RmaError> {
-        if let Some(ref provider) = self.rdma_provider {
-            provider
-                .post_read(peer_addr, remote_vaddr, rkey, local_vaddr, len)
-                .map_err(|e| RmaError::QueuePairError(e.to_string()))?;
+        if self.hardware_accelerated {
+            if let Some(ref provider) = self.rdma_provider {
+                provider
+                    .post_read(peer_addr, remote_vaddr, rkey, local_vaddr, len)
+                    .map_err(|e| RmaError::QueuePairError(e.to_string()))?;
+            }
+            self.completed_ops.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            return Ok(());
         }
-        self.completed_ops.fetch_add(1, Ordering::Relaxed);
-        tokio::task::yield_now().await;
-        Ok(())
+
+        // Real TCP data plane: connect to the peer, request the bytes, and
+        // copy them into the local destination buffer.
+        use socket_server::{recv_typed, send_typed, SocketRequest, SocketResponse};
+        let mut stream = tokio::net::TcpStream::connect(peer_addr)
+            .await
+            .map_err(|e| RmaError::IoError(e))?;
+        send_typed(
+            &mut stream,
+            &SocketRequest::Read { rkey, vaddr: remote_vaddr, len: len as u32 },
+        )
+        .await
+        .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
+        match recv_typed(&mut stream).await {
+            Ok(SocketResponse::Data { status: STATUS_OK, data }) => {
+                if data.len() != len {
+                    return Err(RmaError::IoError(std::io::Error::other(format!(
+                        "short read: expected {len} bytes, got {}",
+                        data.len()
+                    ))));
+                }
+                // Safety: local_vaddr is the caller's registered destination.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), local_vaddr as *mut u8, len);
+                }
+                self.completed_ops.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Ok(SocketResponse::Data { status, .. }) => Err(RmaError::QueuePairError(format!(
+                "remote read failed: status {status}"
+            ))),
+            Ok(SocketResponse::Ack { status, message }) => Err(RmaError::QueuePairError(format!(
+                "remote read failed (status {status}): {message}"
+            ))),
+            Ok(_) => Err(RmaError::IoError(std::io::Error::other("unexpected read response"))),
+            Err(e) => Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
+        }
     }
 
     pub async fn rdma_write(
@@ -262,14 +383,44 @@ impl RmaTransportEngine {
         local_vaddr: u64,
         len: usize,
     ) -> Result<(), RmaError> {
-        if let Some(ref provider) = self.rdma_provider {
-            provider
-                .post_write(peer_addr, remote_vaddr, rkey, local_vaddr, len)
-                .map_err(|e| RmaError::QueuePairError(e.to_string()))?;
+        if self.hardware_accelerated {
+            if let Some(ref provider) = self.rdma_provider {
+                provider
+                    .post_write(peer_addr, remote_vaddr, rkey, local_vaddr, len)
+                    .map_err(|e| RmaError::QueuePairError(e.to_string()))?;
+            }
+            self.completed_ops.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            return Ok(());
         }
-        self.completed_ops.fetch_add(1, Ordering::Relaxed);
-        tokio::task::yield_now().await;
-        Ok(())
+
+        // Gather the local payload first.
+        let mut data = vec![0u8; len];
+        unsafe {
+            std::ptr::copy_nonoverlapping(local_vaddr as *const u8, data.as_mut_ptr(), len);
+        }
+
+        use socket_server::{recv_typed, send_typed, SocketRequest, SocketResponse};
+        let mut stream = tokio::net::TcpStream::connect(peer_addr)
+            .await
+            .map_err(|e| RmaError::IoError(e))?;
+        send_typed(
+            &mut stream,
+            &SocketRequest::Write { rkey, vaddr: remote_vaddr, data, immediate: None },
+        )
+        .await
+        .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
+        match recv_typed(&mut stream).await {
+            Ok(SocketResponse::Ack { status: STATUS_OK, .. }) => {
+                self.completed_ops.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Ok(SocketResponse::Ack { status, message }) => Err(RmaError::QueuePairError(format!(
+                "remote write failed (status {status}): {message}"
+            ))),
+            Ok(_) => Err(RmaError::IoError(std::io::Error::other("unexpected write response"))),
+            Err(e) => Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
+        }
     }
 
     pub async fn rdma_write_immediate(
@@ -279,10 +430,41 @@ impl RmaTransportEngine {
         rkey: u32,
         local_vaddr: u64,
         len: usize,
-        _immediate_data: u32,
+        immediate_data: u32,
     ) -> Result<(), RmaError> {
-        // Software provider doesn't support immediate; delegate to normal write.
-        self.rdma_write(peer_addr, remote_vaddr, rkey, local_vaddr, len).await
+        if self.hardware_accelerated {
+            // No verbs backend yet; fall through to the plain write so the
+            // payload still lands (the immediate is dropped with a warning).
+            warn!("Hardware write-immediate not implemented; sending plain write");
+            return self.rdma_write(peer_addr, remote_vaddr, rkey, local_vaddr, len).await;
+        }
+
+        let mut data = vec![0u8; len];
+        unsafe {
+            std::ptr::copy_nonoverlapping(local_vaddr as *const u8, data.as_mut_ptr(), len);
+        }
+
+        use socket_server::{recv_typed, send_typed, SocketRequest, SocketResponse};
+        let mut stream = tokio::net::TcpStream::connect(peer_addr)
+            .await
+            .map_err(|e| RmaError::IoError(e))?;
+        send_typed(
+            &mut stream,
+            &SocketRequest::Write { rkey, vaddr: remote_vaddr, data, immediate: Some(immediate_data) },
+        )
+        .await
+        .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
+        match recv_typed(&mut stream).await {
+            Ok(SocketResponse::Ack { status: STATUS_OK, .. }) => {
+                self.completed_ops.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Ok(SocketResponse::Ack { status, message }) => Err(RmaError::QueuePairError(format!(
+                "remote write-immediate failed (status {status}): {message}"
+            ))),
+            Ok(_) => Err(RmaError::IoError(std::io::Error::other("unexpected write response"))),
+            Err(e) => Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
+        }
     }
 
     pub async fn rdma_atomic_cas(
@@ -293,14 +475,40 @@ impl RmaTransportEngine {
         compare: u64,
         swap: u64,
     ) -> Result<u64, RmaError> {
-        if let Some(ref provider) = self.rdma_provider {
-            return provider
-                .post_atomic_cas(peer_addr, remote_vaddr, rkey, compare, swap)
-                .map_err(|e| RmaError::CompletionError(e.to_string()));
+        if self.hardware_accelerated {
+            if let Some(ref provider) = self.rdma_provider {
+                let old = provider
+                    .post_atomic_cas(peer_addr, remote_vaddr, rkey, compare, swap)
+                    .map_err(|e| RmaError::CompletionError(e.to_string()))?;
+                self.completed_ops.fetch_add(1, Ordering::Relaxed);
+                return Ok(old);
+            }
+            self.completed_ops.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            return Ok(compare);
         }
-        self.completed_ops.fetch_add(1, Ordering::Relaxed);
-        tokio::task::yield_now().await;
-        Ok(compare)
+
+        use socket_server::{recv_typed, send_typed, SocketRequest, SocketResponse};
+        let mut stream = tokio::net::TcpStream::connect(peer_addr)
+            .await
+            .map_err(|e| RmaError::IoError(e))?;
+        send_typed(
+            &mut stream,
+            &SocketRequest::Cas { rkey, vaddr: remote_vaddr, compare, swap },
+        )
+        .await
+        .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
+        match recv_typed(&mut stream).await {
+            Ok(SocketResponse::CasResult { status: STATUS_OK, old_value }) => {
+                self.completed_ops.fetch_add(1, Ordering::Relaxed);
+                Ok(old_value)
+            }
+            Ok(SocketResponse::CasResult { status, .. }) | Ok(SocketResponse::Ack { status, .. }) => {
+                Err(RmaError::CompletionError(format!("remote CAS failed: status {status}")))
+            }
+            Ok(_) => Err(RmaError::IoError(std::io::Error::other("unexpected CAS response"))),
+            Err(e) => Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
+        }
     }
 
     pub async fn poll_completions(&self, _timeout: Duration) -> Result<Vec<Completion>, RmaError> {
@@ -340,6 +548,238 @@ impl RmaTransportEngine {
         self.register_memory_region(vaddr, length, None)
     }
 
+    /// Handles a data-plane request from a remote peer against our registered
+    /// memory regions. Mirrors one-sided RDMA semantics: only regions that
+    /// were explicitly registered (rkey + vaddr) can be read, written, or
+    /// CAS'd.
+    pub fn handle_socket_request(&self, req: SocketRequest) -> SocketResponse {
+        use socket_server::{SocketRequest, SocketResponse, STATUS_ERR, STATUS_OK};
+
+        fn bounds_err(rkey: u32, vaddr: u64, len: u64) -> SocketResponse {
+            SocketResponse::Ack {
+                status: STATUS_ERR,
+                message: format!("invalid access rkey={rkey} vaddr=0x{vaddr:x} len={len}"),
+            }
+        }
+
+        match req {
+            SocketRequest::Read { rkey, vaddr, len } => {
+                let region = match self.registered_regions.read().get(&rkey).copied() {
+                    Some(r) => r,
+                    None => return bounds_err(rkey, vaddr, len as u64),
+                };
+                let Some(offset) = vaddr.checked_sub(region.vaddr) else {
+                    return bounds_err(rkey, vaddr, len as u64);
+                };
+                if offset + len as u64 > region.length as u64 {
+                    return bounds_err(rkey, vaddr, len as u64);
+                }
+                let mut data = vec![0u8; len as usize];
+                // Safety: the range was validated against a region this
+                // process registered with real backing memory.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        (region.vaddr + offset) as *const u8,
+                        data.as_mut_ptr(),
+                        len as usize,
+                    );
+                }
+                SocketResponse::Data { status: STATUS_OK, data }
+            }
+            SocketRequest::Write { rkey, vaddr, data, immediate: _immediate } => {
+                let region = match self.registered_regions.read().get(&rkey).copied() {
+                    Some(r) => r,
+                    None => return bounds_err(rkey, vaddr, data.len() as u64),
+                };
+                let Some(offset) = vaddr.checked_sub(region.vaddr) else {
+                    return bounds_err(rkey, vaddr, data.len() as u64);
+                };
+                if offset + data.len() as u64 > region.length as u64 {
+                    return bounds_err(rkey, vaddr, data.len() as u64);
+                }
+                // Safety: validated registered region.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        (region.vaddr + offset) as *mut u8,
+                        data.len(),
+                    );
+                }
+                SocketResponse::Ack {
+                    status: STATUS_OK,
+                    message: format!("wrote {} bytes", data.len()),
+                }
+            }
+            SocketRequest::Cas { rkey, vaddr, compare, swap } => {
+                let region = match self.registered_regions.read().get(&rkey).copied() {
+                    Some(r) => r,
+                    None => return bounds_err(rkey, vaddr, 8),
+                };
+                let Some(offset) = vaddr.checked_sub(region.vaddr) else {
+                    return bounds_err(rkey, vaddr, 8);
+                };
+                if offset + 8 > region.length as u64 {
+                    return bounds_err(rkey, vaddr, 8);
+                }
+                // Serialize remote CAS against other in-flight CAS requests.
+                let _guard = self.cas_lock.lock();
+                // Safety: validated registered region.
+                let old_value = unsafe {
+                    let ptr = (region.vaddr + offset) as *mut u64;
+                    let old = ptr.read_unaligned();
+                    if old == compare {
+                        ptr.write_unaligned(swap);
+                    }
+                    old
+                };
+                SocketResponse::CasResult { status: STATUS_OK, old_value }
+            }
+            SocketRequest::Intro { intro } => {
+                let cb = self.peer_intro_cb.read().clone();
+                match cb {
+                    Some(cb) => {
+                        cb(intro);
+                        SocketResponse::Ack { status: STATUS_OK, message: "peer registered".into() }
+                    }
+                    None => SocketResponse::Ack {
+                        status: STATUS_ERR,
+                        message: "this node does not accept introductions".into(),
+                    },
+                }
+            }
+        }
+    }
+
+    /// Appends an invalidation entry to a peer's invalidation ring over the
+    /// socket data plane. All requests run on a single connection so their
+    /// order is preserved:
+    ///   1. read the remote tail
+    ///   2. write the 32-byte entry with valid=0
+    ///   3. write the 8-byte commit flag (valid=1)
+    ///   4. CAS the tail from expected to expected+1 (retried on contention)
+    pub async fn append_invalidation(
+        &self,
+        peer_addr: SocketAddr,
+        inval_vaddr: u64,
+        inval_rkey: u32,
+        vaddr: u64,
+        new_version: u64,
+        page_size: u64,
+    ) -> Result<(), RmaError> {
+        use socket_server::{recv_typed, send_typed, SocketRequest, SocketResponse, STATUS_OK};
+        const NUM_ENTRIES: u64 = 1024;
+        const ENTRY_SIZE: u64 = 32;
+
+        let mut stream = tokio::net::TcpStream::connect(peer_addr)
+            .await
+            .map_err(|e| RmaError::IoError(e))?;
+
+        for _attempt in 0..3 {
+            // 1. Read the remote tail (offset 8 in the ring).
+            send_typed(
+                &mut stream,
+                &SocketRequest::Read { rkey: inval_rkey, vaddr: inval_vaddr + 8, len: 8 },
+            )
+            .await
+            .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
+            let tail = match recv_typed(&mut stream).await {
+                Ok(SocketResponse::Data { status: STATUS_OK, data }) => {
+                    u64::from_le_bytes(data[..8].try_into().unwrap_or([0u8; 8]))
+                }
+                Ok(SocketResponse::Ack { status, message }) => {
+                    return Err(RmaError::QueuePairError(format!(
+                        "tail read failed (status {status}): {message}"
+                    )));
+                }
+                Ok(_) => return Err(RmaError::IoError(std::io::Error::other("unexpected tail response"))),
+                Err(e) => return Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
+            };
+
+            let entry_addr = inval_vaddr + 16 + (tail % NUM_ENTRIES) * ENTRY_SIZE;
+
+            // 2. Write the payload with valid=0 (not yet committed).
+            let mut entry = [0u8; 32];
+            entry[8..16].copy_from_slice(&vaddr.to_le_bytes());
+            entry[16..24].copy_from_slice(&new_version.to_le_bytes());
+            entry[24..32].copy_from_slice(&page_size.to_le_bytes());
+            send_typed(
+                &mut stream,
+                &SocketRequest::Write {
+                    rkey: inval_rkey,
+                    vaddr: entry_addr,
+                    data: entry.to_vec(),
+                    immediate: None,
+                },
+            )
+            .await
+            .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
+            match recv_typed(&mut stream).await {
+                Ok(SocketResponse::Ack { status: STATUS_OK, .. }) => {}
+                Ok(SocketResponse::Ack { status, message }) => {
+                    return Err(RmaError::QueuePairError(format!(
+                        "entry write failed (status {status}): {message}"
+                    )));
+                }
+                Ok(_) => return Err(RmaError::IoError(std::io::Error::other("unexpected entry write response"))),
+                Err(e) => return Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
+            }
+
+            // 3. Commit: write the valid flag last.
+            send_typed(
+                &mut stream,
+                &SocketRequest::Write {
+                    rkey: inval_rkey,
+                    vaddr: entry_addr,
+                    data: 1u64.to_le_bytes().to_vec(),
+                    immediate: None,
+                },
+            )
+            .await
+            .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
+            match recv_typed(&mut stream).await {
+                Ok(SocketResponse::Ack { status: STATUS_OK, .. }) => {}
+                Ok(SocketResponse::Ack { status, message }) => {
+                    return Err(RmaError::QueuePairError(format!(
+                        "commit write failed (status {status}): {message}"
+                    )));
+                }
+                Ok(_) => return Err(RmaError::IoError(std::io::Error::other("unexpected commit response"))),
+                Err(e) => return Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
+            }
+
+            // 4. CAS the tail to publish the entry.
+            send_typed(
+                &mut stream,
+                &SocketRequest::Cas {
+                    rkey: inval_rkey,
+                    vaddr: inval_vaddr + 8,
+                    compare: tail,
+                    swap: tail + 1,
+                },
+            )
+            .await
+            .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
+            match recv_typed(&mut stream).await {
+                Ok(SocketResponse::CasResult { status: STATUS_OK, old_value }) => {
+                    if old_value == tail {
+                        return Ok(());
+                    }
+                    // Concurrent writer advanced the tail; retry with the new value.
+                    debug!("Invalidation tail CAS contention ({} != {}); retrying", old_value, tail);
+                }
+                Ok(SocketResponse::CasResult { status, .. }) | Ok(SocketResponse::Ack { status, .. }) => {
+                    return Err(RmaError::CompletionError(format!("tail CAS failed: status {status}")));
+                }
+                Ok(_) => return Err(RmaError::IoError(std::io::Error::other("unexpected CAS response"))),
+                Err(e) => return Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
+            }
+        }
+
+        Err(RmaError::CompletionError(
+            "invalidation tail CAS kept losing contention".to_string(),
+        ))
+    }
+
     pub fn config(&self) -> &RdmaEndpointConfig {
         &self.config
     }
@@ -349,7 +789,9 @@ impl RmaTransportEngine {
     }
 
     pub fn enable_srq(&self) -> Result<(), RmaError> {
-        if !self.config.enable_srq {
+        // SRQ is not implemented; requesting it must fail, requesting to
+        // disable (the default) is a no-op success. (Previously inverted.)
+        if self.config.enable_srq {
             return Err(RmaError::Unimplemented("SRQ support not yet implemented".to_string()));
         }
         Ok(())
@@ -357,5 +799,59 @@ impl RmaTransportEngine {
 
     pub fn set_inline_threshold(&self, _max_bytes: u32) -> Result<(), RmaError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    fn engine() -> Arc<RmaTransportEngine> {
+        let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        RmaTransportEngine::auto_detect(RdmaEndpointConfig::default(), listen).expect("engine")
+    }
+
+    #[tokio::test]
+    async fn test_hardware_accelerated_branch_completes_ops() {
+        // No RDMA hardware exists in tests; force the provider branch so the
+        // hardware-accelerated code path of read/write/cas/immediate is
+        // exercised (it previously had zero coverage).
+        let mut engine = engine();
+        Arc::get_mut(&mut engine)
+            .expect("unique owner")
+            .hardware_accelerated = true;
+
+        let peer: SocketAddr = "127.0.0.1:19002".parse().unwrap();
+        let buf: &'static mut [u8] = Box::leak(vec![0x11u8; 4096].into_boxed_slice());
+        let vaddr = buf.as_ptr() as u64;
+
+        engine
+            .rdma_read(peer, vaddr, 1, vaddr, 4096)
+            .await
+            .expect("read");
+        engine
+            .rdma_write(peer, vaddr, 1, vaddr, 4096)
+            .await
+            .expect("write");
+        let old = engine
+            .rdma_atomic_cas(peer, vaddr, 1, 7, 42)
+            .await
+            .expect("cas");
+        assert_eq!(old, 7, "software CAS returns the compare value");
+        engine
+            .rdma_write_immediate(peer, vaddr, 1, vaddr, 4096, 0xAA)
+            .await
+            .expect("write-immediate");
+
+        assert_eq!(
+            engine.completed_operations_count(),
+            4,
+            "all four ops must complete"
+        );
+        assert!(
+            buf.iter().all(|&b| b == 0x11),
+            "the software provider must not move memory"
+        );
     }
 }
