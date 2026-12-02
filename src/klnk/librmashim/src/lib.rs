@@ -128,6 +128,11 @@ pub struct RmaTransportEngine {
     peer_intro_cb: parking_lot::RwLock<Option<Arc<dyn Fn(PeerIntro) + Send + Sync>>>,
     /// Actual bound data-plane address (set after the listener binds).
     bound_addr: parking_lot::RwLock<Option<SocketAddr>>,
+    /// Pool of reusable data-plane TCP connections keyed by peer. The
+    /// socket data plane previously opened a fresh connection per operation,
+    /// paying TCP setup and slow-start on every block transfer; pooled
+    /// streams remove that per-request machinery.
+    socket_pool: std::sync::Mutex<HashMap<SocketAddr, Vec<tokio::net::TcpStream>>>,
 }
 
 impl RmaTransportEngine {
@@ -170,6 +175,7 @@ impl RmaTransportEngine {
             cas_lock: parking_lot::Mutex::new(()),
             peer_intro_cb: parking_lot::RwLock::new(None),
             bound_addr: parking_lot::RwLock::new(None),
+            socket_pool: std::sync::Mutex::new(HashMap::new()),
         });
 
         // In software mode, start the real TCP data-plane server when a bind
@@ -318,6 +324,73 @@ impl RmaTransportEngine {
         Ok(())
     }
 
+    /// Maximum streams kept per peer in the socket pool.
+    const SOCKET_POOL_MAX: usize = 8;
+
+    /// Takes a pooled stream for `peer`, or opens a new connection.
+    async fn take_stream(
+        &self,
+        peer: SocketAddr,
+    ) -> Result<tokio::net::TcpStream, RmaError> {
+        if let Some(stream) = self
+            .socket_pool
+            .lock()
+            .unwrap()
+            .get_mut(&peer)
+            .and_then(|v| v.pop())
+        {
+            return Ok(stream);
+        }
+        tokio::net::TcpStream::connect(peer)
+            .await
+            .map_err(RmaError::IoError)
+    }
+
+    /// Returns a healthy stream to the pool (dropped when the pool is full).
+    fn put_stream(&self, peer: SocketAddr, stream: tokio::net::TcpStream) {
+        let mut pool = self.socket_pool.lock().unwrap();
+        let entry = pool.entry(peer).or_default();
+        if entry.len() < Self::SOCKET_POOL_MAX {
+            entry.push(stream);
+        }
+    }
+
+    /// Runs `op` on a pooled connection, reconnecting and retrying once on
+    /// failure (a stale pooled stream is simply replaced).
+    async fn with_pooled_stream<T, F>(
+        &self,
+        peer: SocketAddr,
+        mut op: F,
+    ) -> Result<T, RmaError>
+    where
+        F: for<'a> FnMut(
+            &'a mut tokio::net::TcpStream,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<T, RmaError>> + Send + 'a>,
+        >,
+        T: Send,
+    {
+        let mut stream = self.take_stream(peer).await?;
+        match op(&mut stream).await {
+            Ok(v) => {
+                self.put_stream(peer, stream);
+                Ok(v)
+            }
+            Err(_) => {
+                let mut fresh = tokio::net::TcpStream::connect(peer)
+                    .await
+                    .map_err(RmaError::IoError)?;
+                match op(&mut fresh).await {
+                    Ok(v) => {
+                        self.put_stream(peer, fresh);
+                        Ok(v)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
     pub async fn rdma_read(
         &self,
         peer_addr: SocketAddr,
@@ -337,42 +410,114 @@ impl RmaTransportEngine {
             return Ok(());
         }
 
-        // Real TCP data plane: connect to the peer, request the bytes, and
-        // copy them into the local destination buffer.
+        // Real TCP data plane over a pooled connection.
         use socket_server::{recv_typed, send_typed, SocketRequest, SocketResponse};
-        let mut stream = tokio::net::TcpStream::connect(peer_addr)
+        let result = self.with_pooled_stream(peer_addr, move |stream| Box::pin(async move {
+            send_typed(
+                stream,
+                &SocketRequest::Read { rkey, vaddr: remote_vaddr, len: len as u32 },
+            )
             .await
-            .map_err(|e| RmaError::IoError(e))?;
-        send_typed(
-            &mut stream,
-            &SocketRequest::Read { rkey, vaddr: remote_vaddr, len: len as u32 },
-        )
-        .await
-        .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
-        match recv_typed(&mut stream).await {
-            Ok(SocketResponse::Data { status: STATUS_OK, data }) => {
-                if data.len() != len {
-                    return Err(RmaError::IoError(std::io::Error::other(format!(
-                        "short read: expected {len} bytes, got {}",
-                        data.len()
-                    ))));
+            .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
+            match recv_typed(stream).await {
+                Ok(SocketResponse::Data { status: STATUS_OK, data }) => {
+                    if data.len() != len {
+                        return Err(RmaError::IoError(std::io::Error::other(format!(
+                            "short read: expected {len} bytes, got {}",
+                            data.len()
+                        ))));
+                    }
+                    // Safety: local_vaddr is the caller's registered destination.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(data.as_ptr(), local_vaddr as *mut u8, len);
+                    }
+                    Ok(())
                 }
-                // Safety: local_vaddr is the caller's registered destination.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), local_vaddr as *mut u8, len);
-                }
-                self.completed_ops.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+                Ok(SocketResponse::Data { status, .. }) => Err(RmaError::QueuePairError(format!(
+                    "remote read failed: status {status}"
+                ))),
+                Ok(SocketResponse::Ack { status, message }) => Err(RmaError::QueuePairError(
+                    format!("remote read failed (status {status}): {message}"),
+                )),
+                Ok(_) => Err(RmaError::IoError(std::io::Error::other("unexpected read response"))),
+                Err(e) => Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
             }
-            Ok(SocketResponse::Data { status, .. }) => Err(RmaError::QueuePairError(format!(
-                "remote read failed: status {status}"
-            ))),
-            Ok(SocketResponse::Ack { status, message }) => Err(RmaError::QueuePairError(format!(
-                "remote read failed (status {status}): {message}"
-            ))),
-            Ok(_) => Err(RmaError::IoError(std::io::Error::other("unexpected read response"))),
-            Err(e) => Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
+        }))
+        .await;
+        if result.is_ok() {
+            self.completed_ops.fetch_add(1, Ordering::Relaxed);
         }
+        result
+    }
+
+    /// Fetches a batch of remote ranges over ONE pooled connection, sending
+    /// every request before reading any response (pipelined). This removes
+    /// the per-request round trip that dominated prefetch-style bursts in the
+    /// strictly half-duplex per-op path.
+    pub async fn rdma_read_batch(
+        &self,
+        peer_addr: SocketAddr,
+        reqs: &[(u64, u32, u64, usize)], // (remote_vaddr, rkey, local_vaddr, len)
+    ) -> Result<(), RmaError> {
+        if self.hardware_accelerated {
+            for &(vaddr, rkey, local_vaddr, len) in reqs {
+                self.rdma_read(peer_addr, vaddr, rkey, local_vaddr, len).await?;
+            }
+            return Ok(());
+        }
+        use socket_server::{recv_typed, send_typed, SocketRequest, SocketResponse};
+        let n_reqs = reqs.len();
+        let reqs = std::sync::Arc::new(reqs.to_vec());
+        let result = self.with_pooled_stream(peer_addr, move |stream| {
+            let reqs = reqs.clone();
+            Box::pin(async move {
+            for &(vaddr, rkey, _, len) in reqs.iter() {
+                send_typed(stream, &SocketRequest::Read { rkey, vaddr, len: len as u32 })
+                    .await
+                    .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
+            }
+            for &(_, _, local_vaddr, len) in reqs.iter() {
+                match recv_typed(stream).await {
+                    Ok(SocketResponse::Data { status: STATUS_OK, data }) => {
+                        if data.len() != len {
+                            return Err(RmaError::IoError(std::io::Error::other(format!(
+                                "short read: expected {len} bytes, got {}",
+                                data.len()
+                            ))));
+                        }
+                        // Safety: caller-provided registered destination.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(data.as_ptr(), local_vaddr as *mut u8, len);
+                        }
+                    }
+                    Ok(SocketResponse::Data { status, .. }) => {
+                        return Err(RmaError::QueuePairError(format!(
+                            "remote read failed: status {status}"
+                        )));
+                    }
+                    Ok(SocketResponse::Ack { status, message }) => {
+                        return Err(RmaError::QueuePairError(format!(
+                            "remote read failed (status {status}): {message}"
+                        )));
+                    }
+                    Ok(_) => {
+                        return Err(RmaError::IoError(std::io::Error::other(
+                            "unexpected read response",
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(RmaError::IoError(std::io::Error::other(e.to_string())));
+                    }
+                }
+            }
+            Ok(())
+        })
+        })
+        .await;
+        if result.is_ok() {
+            self.completed_ops.fetch_add(n_reqs as u64, Ordering::Relaxed);
+        }
+        result
     }
 
     pub async fn rdma_write(
@@ -394,33 +539,32 @@ impl RmaTransportEngine {
             return Ok(());
         }
 
-        // Gather the local payload first.
-        let mut data = vec![0u8; len];
-        unsafe {
-            std::ptr::copy_nonoverlapping(local_vaddr as *const u8, data.as_mut_ptr(), len);
-        }
-
         use socket_server::{recv_typed, send_typed, SocketRequest, SocketResponse};
-        let mut stream = tokio::net::TcpStream::connect(peer_addr)
-            .await
-            .map_err(|e| RmaError::IoError(e))?;
-        send_typed(
-            &mut stream,
-            &SocketRequest::Write { rkey, vaddr: remote_vaddr, data, immediate: None },
-        )
-        .await
-        .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
-        match recv_typed(&mut stream).await {
-            Ok(SocketResponse::Ack { status: STATUS_OK, .. }) => {
-                self.completed_ops.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+        let result = self.with_pooled_stream(peer_addr, move |stream| Box::pin(async move {
+            let mut data = vec![0u8; len];
+            unsafe {
+                std::ptr::copy_nonoverlapping(local_vaddr as *const u8, data.as_mut_ptr(), len);
             }
-            Ok(SocketResponse::Ack { status, message }) => Err(RmaError::QueuePairError(format!(
-                "remote write failed (status {status}): {message}"
-            ))),
-            Ok(_) => Err(RmaError::IoError(std::io::Error::other("unexpected write response"))),
-            Err(e) => Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
+            send_typed(
+                stream,
+                &SocketRequest::Write { rkey, vaddr: remote_vaddr, data, immediate: None },
+            )
+            .await
+            .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
+            match recv_typed(stream).await {
+                Ok(SocketResponse::Ack { status: STATUS_OK, .. }) => Ok(()),
+                Ok(SocketResponse::Ack { status, message }) => Err(RmaError::QueuePairError(
+                    format!("remote write failed (status {status}): {message}"),
+                )),
+                Ok(_) => Err(RmaError::IoError(std::io::Error::other("unexpected write response"))),
+                Err(e) => Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
+            }
+        }))
+        .await;
+        if result.is_ok() {
+            self.completed_ops.fetch_add(1, Ordering::Relaxed);
         }
+        result
     }
 
     pub async fn rdma_write_immediate(
@@ -439,32 +583,32 @@ impl RmaTransportEngine {
             return self.rdma_write(peer_addr, remote_vaddr, rkey, local_vaddr, len).await;
         }
 
-        let mut data = vec![0u8; len];
-        unsafe {
-            std::ptr::copy_nonoverlapping(local_vaddr as *const u8, data.as_mut_ptr(), len);
-        }
-
         use socket_server::{recv_typed, send_typed, SocketRequest, SocketResponse};
-        let mut stream = tokio::net::TcpStream::connect(peer_addr)
-            .await
-            .map_err(|e| RmaError::IoError(e))?;
-        send_typed(
-            &mut stream,
-            &SocketRequest::Write { rkey, vaddr: remote_vaddr, data, immediate: Some(immediate_data) },
-        )
-        .await
-        .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
-        match recv_typed(&mut stream).await {
-            Ok(SocketResponse::Ack { status: STATUS_OK, .. }) => {
-                self.completed_ops.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+        let result = self.with_pooled_stream(peer_addr, move |stream| Box::pin(async move {
+            let mut data = vec![0u8; len];
+            unsafe {
+                std::ptr::copy_nonoverlapping(local_vaddr as *const u8, data.as_mut_ptr(), len);
             }
-            Ok(SocketResponse::Ack { status, message }) => Err(RmaError::QueuePairError(format!(
-                "remote write-immediate failed (status {status}): {message}"
-            ))),
-            Ok(_) => Err(RmaError::IoError(std::io::Error::other("unexpected write response"))),
-            Err(e) => Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
+            send_typed(
+                stream,
+                &SocketRequest::Write { rkey, vaddr: remote_vaddr, data, immediate: Some(immediate_data) },
+            )
+            .await
+            .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
+            match recv_typed(stream).await {
+                Ok(SocketResponse::Ack { status: STATUS_OK, .. }) => Ok(()),
+                Ok(SocketResponse::Ack { status, message }) => Err(RmaError::QueuePairError(
+                    format!("remote write-immediate failed (status {status}): {message}"),
+                )),
+                Ok(_) => Err(RmaError::IoError(std::io::Error::other("unexpected write response"))),
+                Err(e) => Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
+            }
+        }))
+        .await;
+        if result.is_ok() {
+            self.completed_ops.fetch_add(1, Ordering::Relaxed);
         }
+        result
     }
 
     pub async fn rdma_atomic_cas(
@@ -489,26 +633,28 @@ impl RmaTransportEngine {
         }
 
         use socket_server::{recv_typed, send_typed, SocketRequest, SocketResponse};
-        let mut stream = tokio::net::TcpStream::connect(peer_addr)
+        let result = self.with_pooled_stream(peer_addr, move |stream| Box::pin(async move {
+            send_typed(
+                stream,
+                &SocketRequest::Cas { rkey, vaddr: remote_vaddr, compare, swap },
+            )
             .await
-            .map_err(|e| RmaError::IoError(e))?;
-        send_typed(
-            &mut stream,
-            &SocketRequest::Cas { rkey, vaddr: remote_vaddr, compare, swap },
-        )
-        .await
-        .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
-        match recv_typed(&mut stream).await {
-            Ok(SocketResponse::CasResult { status: STATUS_OK, old_value }) => {
-                self.completed_ops.fetch_add(1, Ordering::Relaxed);
-                Ok(old_value)
+            .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
+            match recv_typed(stream).await {
+                Ok(SocketResponse::CasResult { status: STATUS_OK, old_value }) => Ok(old_value),
+                Ok(SocketResponse::CasResult { status, .. })
+                | Ok(SocketResponse::Ack { status, .. }) => {
+                    Err(RmaError::CompletionError(format!("remote CAS failed: status {status}")))
+                }
+                Ok(_) => Err(RmaError::IoError(std::io::Error::other("unexpected CAS response"))),
+                Err(e) => Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
             }
-            Ok(SocketResponse::CasResult { status, .. }) | Ok(SocketResponse::Ack { status, .. }) => {
-                Err(RmaError::CompletionError(format!("remote CAS failed: status {status}")))
-            }
-            Ok(_) => Err(RmaError::IoError(std::io::Error::other("unexpected CAS response"))),
-            Err(e) => Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
+        }))
+        .await;
+        if result.is_ok() {
+            self.completed_ops.fetch_add(1, Ordering::Relaxed);
         }
+        result
     }
 
     pub async fn poll_completions(&self, _timeout: Duration) -> Result<Vec<Completion>, RmaError> {

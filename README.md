@@ -6,7 +6,7 @@
 
 ---
 
-## 🏗️ Architecture Overview
+## 🏛️ Architecture Overview
 
 ```
 ┌────────────────────────────────────────────────┐
@@ -44,7 +44,7 @@
 
 ---
 
-## 🧩 Key Components & Crate Layout
+## 🧱 Key Components & Crate Layout
 
 | Component Directory | Module Crate | Functionality & Role |
 | --- | --- | --- |
@@ -67,7 +67,7 @@
 
 ---
 
-## 🤝 DSM–KV Cache Decoupling
+## 🔗 DSM–KV Cache Decoupling
 
 The distributed shared memory (DSM) core is **completely decoupled** from the KV‑cache management layer.
 
@@ -105,7 +105,7 @@ Virthub includes **precision‑scalable paged KV‑cache (PSP‑KV)** support.
 
 ## 🚀 Getting Started
 
-### 1. 📦 Install Dependencies
+### 📦 Install Dependencies
 
 The [`install.sh`](./install.sh) script installs all system packages, Rust, and Python dependencies.  
 It also builds the native Rust extension (`_virthub`) automatically via `maturin`.
@@ -119,13 +119,13 @@ It also builds the native Rust extension (`_virthub`) automatically via `maturin
 
 The Python virtual environment is created at `.venv/` and activated automatically by `run.sh` for Python tests.
 
-### 2. 🔨 Build the Workspace
+### 🔨 Build the Workspace
 
 ```bash
 cargo build --release --workspace
 ```
 
-### 3. ⚙️ Configuration (`conf/virthub.toml`)
+### ⚙️ Configuration (`conf/virthub.toml`)
 
 Virthub uses a central TOML configuration file. Below is an example with all major sections, including the new `[vllm]` and `[precision]` blocks:
 
@@ -207,7 +207,7 @@ critical_relax_threshold = 0.82
 For a **multi‑node cluster**, use the ready‑to‑use example in `conf/cluster.toml`.  
 See [docs/MULTI_NODE.md](docs/MULTI_NODE.md) for step‑by‑step instructions.
 
-### 4. 🖥️ Running the Service Daemon
+### 🖥️ Running the Service Daemon
 
 ```bash
 export VIRTHUB_CONFIG="conf/virthub.toml"
@@ -224,39 +224,11 @@ You can also start a local 3‑node cluster for testing:
 
 ---
 
-## 🐍 Python Bindings
-
-The Python bindings are located in [`bindings/python/`](./bindings/python/). They provide connectors for vLLM, SGLang, and LMCache. When the native Rust client is not built, **in‑memory stubs** are automatically used, allowing tests and development without RDMA hardware.
-
-### 📥 Installation
-
-The bindings are installed automatically by `install.sh`. To install manually:
-
-```bash
-cd bindings/python
-pip install -e .[dev]   # install with test dependencies
-```
-
-### 🛠️ Usage
-
-```python
-from virthub.vllm import VirthubKVConnector      # auto-selects V1 or V2 adapter
-from virthub.sglang import VirthubSglangConnector
-from virthub.lmcache import VirthubLmCacheConnector
-
-# Example: vLLM connector (works with GPUModelRunner V1 or V2)
-config = { ... }  # your Virthub config
-connector = VirthubKVConnector(config)
-meta = connector.save_kv_layer(...)   # or pre_forward/post_forward for V2
-```
-
----
-
-## 🔗 Framework Integration Examples (Rust)
+## 🧬 Framework Integration Examples (Rust)
 
 > **Note:** The crate names in Rust use underscores, e.g., `virthub_connector_vllm`, `virthub_connector_sglang`, `virthub_connector_lmcache`.
 
-### 1. ⚡ vLLM (PagedAttention KV-Cache Swapping)
+### ⚡ vLLM (PagedAttention KV-Cache Swapping)
 
 ```rust
 use virthub_config::VirthubConfig;
@@ -278,7 +250,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### 2. 🌳 SGLang (RadixAttention Prefix Sharing)
+### 🌳 SGLang (RadixAttention Prefix Sharing)
 
 ```rust
 use virthub_config::VirthubConfig;
@@ -301,7 +273,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### 3. 🗄️ LMCache (Hierarchical KV Chunk Storage)
+### 🗄️ LMCache (Hierarchical KV Chunk Storage)
 
 ```rust
 use virthub_config::VirthubConfig;
