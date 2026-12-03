@@ -44,7 +44,7 @@
 
 ---
 
-## 🧱 Key Components & Crate Layout
+## ⚙️ Key Components & Crate Layout
 
 | Component Directory | Module Crate | Functionality & Role |
 | --- | --- | --- |
@@ -105,7 +105,7 @@ Virthub includes **precision‑scalable paged KV‑cache (PSP‑KV)** support.
 
 ## 🚀 Getting Started
 
-### 📦 Install Dependencies
+### Install Dependencies
 
 The [`install.sh`](./install.sh) script installs all system packages, Rust, and Python dependencies.  
 It also builds the native Rust extension (`_virthub`) automatically via `maturin`.
@@ -119,13 +119,13 @@ It also builds the native Rust extension (`_virthub`) automatically via `maturin
 
 The Python virtual environment is created at `.venv/` and activated automatically by `run.sh` for Python tests.
 
-### 🔨 Build the Workspace
+### Build the Workspace
 
 ```bash
 cargo build --release --workspace
 ```
 
-### ⚙️ Configuration (`conf/virthub.toml`)
+### Configuration (`conf/virthub.toml`)
 
 Virthub uses a central TOML configuration file. Below is an example with all major sections, including the new `[vllm]` and `[precision]` blocks:
 
@@ -207,7 +207,7 @@ critical_relax_threshold = 0.82
 For a **multi‑node cluster**, use the ready‑to‑use example in `conf/cluster.toml`.  
 See [docs/MULTI_NODE.md](docs/MULTI_NODE.md) for step‑by‑step instructions.
 
-### 🖥️ Running the Service Daemon
+### Running the Service Daemon
 
 ```bash
 export VIRTHUB_CONFIG="conf/virthub.toml"
@@ -228,7 +228,7 @@ You can also start a local 3‑node cluster for testing:
 
 > **Note:** The crate names in Rust use underscores, e.g., `virthub_connector_vllm`, `virthub_connector_sglang`, `virthub_connector_lmcache`.
 
-### ⚡ vLLM (PagedAttention KV-Cache Swapping)
+### vLLM (PagedAttention KV-Cache Swapping)
 
 ```rust
 use virthub_config::VirthubConfig;
@@ -250,7 +250,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### 🌳 SGLang (RadixAttention Prefix Sharing)
+### SGLang (RadixAttention Prefix Sharing)
 
 ```rust
 use virthub_config::VirthubConfig;
@@ -273,7 +273,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### 🗄️ LMCache (Hierarchical KV Chunk Storage)
+### LMCache (Hierarchical KV Chunk Storage)
 
 ```rust
 use virthub_config::VirthubConfig;

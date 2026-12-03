@@ -90,7 +90,9 @@ async fn recv_frame(stream: &mut TcpStream) -> Result<Vec<u8>, SocketServerError
     let mut header = [0u8; 4];
     stream.read_exact(&mut header).await?;
     let len = u32::from_be_bytes(header) as usize;
-    if len > 64 * 1024 * 1024 {
+    // Frame cap: large enough for the biggest KV block transfer (1 GiB);
+    // previously 64 MiB, which rejected large blocks outright.
+    if len > 1024 * 1024 * 1024 {
         return Err(SocketServerError::Transport("frame too large".into()));
     }
     let mut payload = vec![0u8; len];
@@ -156,7 +158,46 @@ async fn serve_connection(engine: Arc<RmaTransportEngine>, mut stream: TcpStream
                 return Err(e);
             }
         };
-        let resp: SocketResponse = engine.handle_socket_request(req);
+        let resp: SocketResponse = match &req {
+            SocketRequest::Read { rkey, vaddr, len } => {
+                match engine.resolve_read_region(*rkey, *vaddr, *len as u64) {
+                    Some((ptr, plen)) => {
+                        // Emit bincode(SocketResponse::Data) layout with the
+                        // payload written straight from the region: no copy.
+                        // Keep the address as usize so the future stays Send;
+                        // the slice is rebuilt immediately before its write.
+                        let ptr_addr = ptr as usize;
+                        let mut header = Vec::with_capacity(13);
+                        header.extend_from_slice(&0u32.to_le_bytes()); // variant Data = 0
+                        header.push(STATUS_OK);
+                        header.extend_from_slice(&(plen as u64).to_le_bytes());
+                        let total = (header.len() + plen) as u32;
+                        use tokio::io::AsyncWriteExt;
+                        if stream.write_all(&total.to_be_bytes()).await.is_err()
+                            || stream.write_all(&header).await.is_err()
+                        {
+                            return Ok(());
+                        }
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(ptr_addr as *const u8, plen)
+                        };
+                        if stream.write_all(slice).await.is_err()
+                            || stream.flush().await.is_err()
+                        {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    None => SocketResponse::Ack {
+                        status: STATUS_ERR,
+                        message: format!(
+                            "invalid access: rkey={rkey} vaddr=0x{vaddr:x} len={len}"
+                        ),
+                    },
+                }
+            }
+            _ => engine.handle_socket_request(req),
+        };
         if send_typed(&mut stream, &resp).await.is_err() {
             return Ok(());
         }

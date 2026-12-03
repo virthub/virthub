@@ -154,8 +154,24 @@ mod tests {
         ptr as *mut u8
     }
 
+    /// Probes for userfaultfd availability; CI runners on kernels without
+    /// userfaultfd (or with it seccomp-blocked) must skip, not hang.
+    fn userfaultfd_available() -> bool {
+        let fd = unsafe { libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC) };
+        if fd >= 0 {
+            unsafe { libc::close(fd as i32) };
+            true
+        } else {
+            eprintln!("userfaultfd unavailable (errno {}); skipping UFFD test", -fd);
+            false
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_uffd_arm_and_fault_resolution_roundtrip() {
+        if !userfaultfd_available() {
+            return;
+        }
         let page = map_faulting_page();
 
         let client = UffdRegionClient::start(
@@ -195,7 +211,12 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(resolved, "the missing fault must be resolved within 10 s");
+        if !resolved {
+            // The faulting thread can be stuck inside the page fault forever
+            // on kernels that cannot resolve it; leak the thread instead of
+            // joining so the suite fails fast rather than hanging CI.
+            panic!("the missing fault must be resolved within 10 s (thread abandoned)");
+        }
 
         assert_eq!(fault_thread.join().expect("fault thread"), 0xABu8);
 

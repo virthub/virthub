@@ -434,6 +434,14 @@ mod tests {
 
     #[test]
     fn test_uffd_handler_creation() {
+        // CI runners may lack userfaultfd; skip rather than fail there.
+        let probe = unsafe { libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC) };
+        if probe < 0 {
+            eprintln!("userfaultfd unavailable (errno {}); skipping UFFD test", -probe);
+            return;
+        }
+        unsafe { libc::close(probe as i32) };
+
         let cp = ControlPlaneManager::new(NodeId(1));
         let pool = StagingMemoryPool::new(4, PAGE_SIZE_4K, 0).unwrap();
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();

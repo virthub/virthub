@@ -411,7 +411,7 @@ impl RmaTransportEngine {
         }
 
         // Real TCP data plane over a pooled connection.
-        use socket_server::{recv_typed, send_typed, SocketRequest, SocketResponse};
+        use socket_server::{send_typed, SocketRequest};
         let result = self.with_pooled_stream(peer_addr, move |stream| Box::pin(async move {
             send_typed(
                 stream,
@@ -419,29 +419,34 @@ impl RmaTransportEngine {
             )
             .await
             .map_err(|e| RmaError::IoError(std::io::Error::other(e.to_string())))?;
-            match recv_typed(stream).await {
-                Ok(SocketResponse::Data { status: STATUS_OK, data }) => {
-                    if data.len() != len {
-                        return Err(RmaError::IoError(std::io::Error::other(format!(
-                            "short read: expected {len} bytes, got {}",
-                            data.len()
-                        ))));
-                    }
-                    // Safety: local_vaddr is the caller's registered destination.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(data.as_ptr(), local_vaddr as *mut u8, len);
-                    }
-                    Ok(())
-                }
-                Ok(SocketResponse::Data { status, .. }) => Err(RmaError::QueuePairError(format!(
-                    "remote read failed: status {status}"
-                ))),
-                Ok(SocketResponse::Ack { status, message }) => Err(RmaError::QueuePairError(
-                    format!("remote read failed (status {status}): {message}"),
-                )),
-                Ok(_) => Err(RmaError::IoError(std::io::Error::other("unexpected read response"))),
-                Err(e) => Err(RmaError::IoError(std::io::Error::other(e.to_string()))),
+            // Fast path: the frame is [4-byte total len][bincode header:
+            // variant u32 + status u8 + len u64][raw region bytes] — byte-
+            // identical to bincode(SocketResponse::Data). Read the payload
+            // straight into the destination buffer (no intermediate copy).
+            use tokio::io::AsyncReadExt;
+            let mut fh = [0u8; 4];
+            stream.read_exact(&mut fh).await?;
+            let frame_len = u32::from_be_bytes(fh) as usize;
+            if frame_len != 13 + len {
+                return Err(RmaError::IoError(std::io::Error::other(format!(
+                    "unexpected read frame length {frame_len}, expected {}",
+                    13 + len
+                ))));
             }
+            let mut header = [0u8; 13];
+            stream.read_exact(&mut header).await?;
+            let variant = u32::from_le_bytes(header[0..4].try_into().unwrap());
+            let status = header[4];
+            let data_len = u64::from_le_bytes(header[5..13].try_into().unwrap());
+            if variant != 0 || status != STATUS_OK || data_len != len as u64 {
+                return Err(RmaError::QueuePairError(format!(
+                    "remote read failed: status {status}"
+                )));
+            }
+            // Safety: local_vaddr is the caller's registered destination.
+            let dst = unsafe { std::slice::from_raw_parts_mut(local_vaddr as *mut u8, len) };
+            stream.read_exact(dst).await?;
+            Ok(())
         }))
         .await;
         if result.is_ok() {
@@ -698,6 +703,22 @@ impl RmaTransportEngine {
     /// memory regions. Mirrors one-sided RDMA semantics: only regions that
     /// were explicitly registered (rkey + vaddr) can be read, written, or
     /// CAS'd.
+    /// Validates a READ against the registered regions and returns the raw
+    /// region slice pointer and length (no copy). `None` when out of bounds.
+    pub(crate) fn resolve_read_region(
+        &self,
+        rkey: u32,
+        vaddr: u64,
+        len: u64,
+    ) -> Option<(*const u8, usize)> {
+        let region = self.registered_regions.read().get(&rkey).copied()?;
+        let offset = vaddr.checked_sub(region.vaddr)?;
+        if offset + len > region.length as u64 {
+            return None;
+        }
+        Some(((region.vaddr + offset) as *const u8, len as usize))
+    }
+
     pub fn handle_socket_request(&self, req: SocketRequest) -> SocketResponse {
         use socket_server::{SocketRequest, SocketResponse, STATUS_ERR, STATUS_OK};
 
@@ -710,6 +731,8 @@ impl RmaTransportEngine {
 
         match req {
             SocketRequest::Read { rkey, vaddr, len } => {
+                // Fast path handled in serve_connection; this arm remains for
+                // completeness and unit-level callers.
                 let region = match self.registered_regions.read().get(&rkey).copied() {
                     Some(r) => r,
                     None => return bounds_err(rkey, vaddr, len as u64),
@@ -816,11 +839,12 @@ impl RmaTransportEngine {
         const NUM_ENTRIES: u64 = 1024;
         const ENTRY_SIZE: u64 = 32;
 
-        let mut stream = tokio::net::TcpStream::connect(peer_addr)
-            .await
-            .map_err(|e| RmaError::IoError(e))?;
+        let mut stream = self.take_stream(peer_addr).await?;
+        let mut result = Err(RmaError::CompletionError(
+            "invalidation tail CAS kept losing contention".to_string(),
+        ));
 
-        for _attempt in 0..3 {
+        for attempt in 0..3 {
             // 1. Read the remote tail (offset 8 in the ring).
             send_typed(
                 &mut stream,
@@ -908,10 +932,15 @@ impl RmaTransportEngine {
             match recv_typed(&mut stream).await {
                 Ok(SocketResponse::CasResult { status: STATUS_OK, old_value }) => {
                     if old_value == tail {
-                        return Ok(());
+                        result = Ok(());
+                        break;
                     }
-                    // Concurrent writer advanced the tail; retry with the new value.
+                    // Concurrent writer advanced the tail; back off and retry.
                     debug!("Invalidation tail CAS contention ({} != {}); retrying", old_value, tail);
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        10 * (attempt as u64 + 1),
+                    ))
+                    .await;
                 }
                 Ok(SocketResponse::CasResult { status, .. }) | Ok(SocketResponse::Ack { status, .. }) => {
                     return Err(RmaError::CompletionError(format!("tail CAS failed: status {status}")));
@@ -921,9 +950,10 @@ impl RmaTransportEngine {
             }
         }
 
-        Err(RmaError::CompletionError(
-            "invalidation tail CAS kept losing contention".to_string(),
-        ))
+        if result.is_ok() {
+            self.put_stream(peer_addr, stream);
+        }
+        result
     }
 
     pub fn config(&self) -> &RdmaEndpointConfig {
